@@ -1,0 +1,1 @@
+`_contained_paths` feeds copying, complete validation, and digests. Never turn an `OSError` while listing or inspecting a directory into an empty subtree: that can falsely validate an unreadable successor or miss a change. Raise `WorkspaceError` with the failing path so `main.py` can report the unusable workspace cleanly.

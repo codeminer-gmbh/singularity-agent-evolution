@@ -321,15 +321,28 @@ def _refuse_symlink_components(root: Path, relative: PurePosixPath) -> None:
 
 
 def _contained_paths(root: Path) -> Iterator[Path]:
-    """Yield every file under one root, in order, following no symbolic link."""
+    """Yield every file under one root, in order, following no symbolic link.
+
+    An unreadable directory is not an empty directory.  Callers use this walk
+    for source copying, validation, and change detection, so silently skipping
+    it could publish or accept a successor whose complete contents were never
+    inspected.
+    """
     try:
         children = sorted(root.iterdir())
-    except OSError:
-        return
+    except OSError as unreadable:
+        raise WorkspaceError(
+            f"{root} could not be listed while walking the workspace: {unreadable}"
+        ) from unreadable
     for child in children:
-        if child.is_symlink():
-            continue
-        if child.is_dir():
-            yield from _contained_paths(child)
-        elif child.is_file():
-            yield child
+        try:
+            if child.is_symlink():
+                continue
+            if child.is_dir():
+                yield from _contained_paths(child)
+            elif child.is_file():
+                yield child
+        except OSError as unreadable:
+            raise WorkspaceError(
+                f"{child} could not be inspected while walking the workspace: {unreadable}"
+            ) from unreadable
