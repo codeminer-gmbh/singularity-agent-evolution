@@ -20,6 +20,7 @@ attach any MCP client to a directory::
 """
 
 import json
+import math
 import os
 import sys
 from collections.abc import Mapping, Sequence
@@ -98,26 +99,48 @@ class WorkspaceMcpServer:
         return None if answer is None else json.dumps(answer)
 
     def handle(self, message: Mapping[str, Any]) -> dict[str, Any] | None:
-        """Answer one parsed message.
+        """Answer one parsed JSON-RPC request.
 
-        Args:
-            message: The JSON-RPC message.
-
-        Returns:
-            The response object, or ``None`` for a notification.
-
+        A missing ``id`` is a notification; an explicitly-null id is still a
+        request and is answered with a null id.  Keeping those cases separate
+        matters to stdio clients: silently treating malformed requests as
+        notifications leaves them waiting forever.
         """
+        has_identifier = "id" in message
         identifier = message.get("id")
+        if message.get("jsonrpc") != _JSONRPC_VERSION:
+            return _error(
+                identifier if has_identifier else None,
+                _INVALID_REQUEST,
+                "A message must declare jsonrpc version '2.0'.",
+            )
+        if has_identifier and not _valid_identifier(identifier):
+            return _error(
+                None,
+                _INVALID_REQUEST,
+                "A message id must be a finite string, number, or null.",
+            )
         method = message.get("method")
-        if not isinstance(method, str):
-            return _error_for(identifier, _INVALID_REQUEST, "A message needs a method.")
+        if not isinstance(method, str) or not method:
+            return _error(
+                identifier if has_identifier else None,
+                _INVALID_REQUEST,
+                "A message needs a method.",
+            )
         if method.startswith(_NOTIFICATION_PREFIX):
             # Notifications are one-way by definition, including the
             # ``initialized`` one every client sends after the handshake.
             return None
-        params = message.get("params")
-        body = self._body(method, params if isinstance(params, dict) else {})
-        if identifier is None:
+        params = message.get("params", {})
+        if not isinstance(params, dict):
+            return _error_for(
+                identifier,
+                _INVALID_PARAMS,
+                "Method parameters must be an object.",
+                is_notification=not has_identifier,
+            )
+        body = self._body(method, params)
+        if not has_identifier:
             return None
         return {"jsonrpc": _JSONRPC_VERSION, "id": identifier, **body}
 
@@ -213,9 +236,26 @@ def _error(identifier: object, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": _JSONRPC_VERSION, "id": identifier, **_failure(code, message)}
 
 
-def _error_for(identifier: object, code: int, message: str) -> dict[str, Any] | None:
-    """Return an error response, or nothing when the message was a notification."""
-    return None if identifier is None else _error(identifier, code, message)
+def _valid_identifier(identifier: object) -> bool:
+    """Return whether a value is a JSON-RPC request id.
+
+    Python considers ``bool`` an ``int``, while JSON-RPC does not permit a
+    boolean id, so it is excluded explicitly.
+    """
+    if identifier is None or isinstance(identifier, str):
+        return True
+    if isinstance(identifier, bool):
+        return False
+    return isinstance(identifier, int) or (
+        isinstance(identifier, float) and math.isfinite(identifier)
+    )
+
+
+def _error_for(
+    identifier: object, code: int, message: str, *, is_notification: bool
+) -> dict[str, Any] | None:
+    """Return an error response, unless the invalid input was a notification."""
+    return None if is_notification else _error(identifier, code, message)
 
 
 def build_server(root: Path, budget: Budget | None = None) -> WorkspaceMcpServer:
