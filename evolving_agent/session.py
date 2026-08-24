@@ -194,14 +194,25 @@ class ToolAgentSession:
             # and the reasoning behind them — and each result follows, carrying
             # the identifier that says which call it belongs to.
             conversation.extend(dict(item) for item in reply.output)
-            conversation.extend(
-                {
-                    "type": _TOOL_RESULT,
-                    "call_id": call.identifier,
-                    "output": self._observe(steps, call),
-                }
-                for call in reply.tool_calls
-            )
+            # A model may request several calls at once.  It can take most of
+            # the run's remaining time to produce that request, so check the
+            # deadline between calls as well as between exchanges.  In
+            # particular, do not begin a write after the run has expired.
+            # Still return a result for every call: an orphaned function call
+            # makes the carried Responses history invalid.
+            for call in reply.tool_calls:
+                observation = (
+                    "[error] the time budget ran out before this tool call could run"
+                    if self._deadline.expired()
+                    else self._observe(steps, call)
+                )
+                conversation.append(
+                    {
+                        "type": _TOOL_RESULT,
+                        "call_id": call.identifier,
+                        "output": observation,
+                    }
+                )
         return SessionOutcome(
             finished=False,
             summary="",
