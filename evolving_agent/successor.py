@@ -40,7 +40,10 @@ def successor_problems(workspace: Workspace) -> tuple[str, ...]:
         published, built and started.
 
     """
-    entries = workspace.entries()
+    # ``entries`` is intentionally capped for a model-facing listing.  A
+    # successor check is a publication gate instead, so it must inspect files
+    # beyond that cap as well.
+    entries = tuple(workspace.iter_entries())
     if not entries:
         return ("the workspace is empty; a successor needs a complete source tree",)
     present = {entry.relative_path: entry.byte_size for entry in entries}
@@ -61,9 +64,10 @@ def successor_problems(workspace: Workspace) -> tuple[str, ...]:
 def _unparsable(workspace: Workspace, relative_path: str) -> str:
     """Return why one Python file cannot be used, or nothing when it can.
 
-    Only as much of a file as is scanned is read, so one enormous file cannot
-    take the run's memory with it — and one that fills the scan is left alone
-    rather than judged on the part that was read.
+    Only a bounded prefix is read, so one enormous file cannot take the run's
+    memory with it. A file that reaches that bound is explicitly rejected:
+    accepting it would silently publish an unparsed tail, where a syntax error
+    can hide until the next container is built.
     """
     if not relative_path.endswith(_PYTHON_SUFFIX):
         return ""
@@ -73,7 +77,10 @@ def _unparsable(workspace: Workspace, relative_path: str) -> str:
     except (OSError, WorkspaceError) as unreadable:
         return f"{relative_path} could not be read: {unreadable}"
     if len(source) >= _MAX_SCANNED_BYTES:
-        return ""
+        return (
+            f"{relative_path} is at least {_MAX_SCANNED_BYTES} bytes and "
+            "cannot be fully syntax-checked"
+        )
     try:
         ast.parse(source, filename=relative_path)
     except (SyntaxError, ValueError) as broken:

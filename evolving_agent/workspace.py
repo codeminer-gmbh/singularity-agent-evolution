@@ -17,6 +17,7 @@ import shutil
 import stat
 import tempfile
 from collections.abc import Iterator
+from itertools import islice
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -123,33 +124,33 @@ class Workspace:
             )
         return resolved
 
-    def entries(self) -> tuple[FileEntry, ...]:
-        """Return every file in the tree, sorted, bytecode and metadata aside.
+    def iter_entries(self) -> Iterator[FileEntry]:
+        """Yield every publishable regular file in sorted order.
 
-        Returns:
-            One entry per regular file the workspace actually holds, up to the
-            listing limit. Symbolic links are not among them: they are not
-            source, and one pointing out of the tree would otherwise be read as
-            though it were.
-
+        Unlike :meth:`entries`, this is deliberately not capped for model
+        context. Internal integrity work (digesting and successor validation)
+        must see the complete tree: otherwise a file after a friendly listing's
+        limit could change unnoticed or carry invalid Python into the image.
         """
         root = self._root.resolve()
         if not root.is_dir():
-            return ()
-        found: list[FileEntry] = []
+            return
         for path in _contained_paths(root):
             relative = path.relative_to(root)
-            if _is_skipped(relative):
-                continue
-            found.append(
-                FileEntry(
+            if not _is_skipped(relative):
+                yield FileEntry(
                     relative_path=relative.as_posix(),
                     byte_size=path.stat().st_size,
                 )
-            )
-            if len(found) == _MAX_LISTED_FILES:
-                break
-        return tuple(found)
+
+    def entries(self) -> tuple[FileEntry, ...]:
+        """Return a context-safe prefix of the workspace file listing.
+
+        Symbolic links, bytecode, and metadata are excluded. The cap applies
+        only to this presentation method; use :meth:`iter_entries` for checks
+        that must cover the entire successor tree.
+        """
+        return tuple(islice(self.iter_entries(), _MAX_LISTED_FILES))
 
     def is_empty(self) -> bool:
         """Report whether the tree holds no file worth improving on."""
@@ -312,7 +313,7 @@ class Workspace:
         """
         running = hashlib.sha256()
         root = self._root.resolve()
-        for entry in self.entries():
+        for entry in self.iter_entries():
             running.update(entry.relative_path.encode("utf-8"))
             running.update((root / entry.relative_path).read_bytes())
         return running.hexdigest()
