@@ -1,0 +1,1 @@
+Model-facing `Workspace.entries()` is intentionally capped at 500 paths. Do not use it for integrity decisions: `iter_entries()` streams the full contained tree and is used by `digest()` and `successor_problems()`. This prevents a changed or syntactically broken file after the listing cap from being missed while keeping tool output bounded.
