@@ -14,7 +14,9 @@ The MCP server publishes file and command tools together with their JSON
 schemas. Those schemas become OpenAI Responses API function definitions, so
 there is only one tool registry. The model can inspect and edit its workspace,
 run bounded commands, observe their results, and repeat until it returns a
-final response.
+final response. The entry point contains a final exception boundary too: an
+unforeseen implementation or SDK failure becomes a failed run with a concise
+stderr diagnostic rather than a traceback; probe stdout remains answer-only.
 
 Requests use `/v1/responses` with `store: false`. The session therefore carries
 its own model output and trims history when necessary. The implementation is

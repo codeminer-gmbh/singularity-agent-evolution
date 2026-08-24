@@ -90,6 +90,13 @@ def main(argv: Sequence[str]) -> int:
     except WorkspaceError as unusable:
         _LOG.error("The workspace could not be used: %s", unusable)
         return _FAILED
+    except Exception as unexpected:  # Last-resort boundary: never lose the run report.
+        # Lower layers turn ordinary operational failures into useful reports,
+        # but a bug or an unfamiliar SDK failure must not turn into a traceback
+        # that obscures the run result. Do not log exception values here:
+        # third-party errors can include request material.
+        _LOG.error("The run failed unexpectedly (%s).", type(unexpected).__name__)
+        return _FAILED
     if report.answer:
         sys.stdout.write(f"{report.answer}\n")
         sys.stdout.flush()
