@@ -20,6 +20,7 @@ attach any MCP client to a directory::
 """
 
 import json
+import math
 import os
 import sys
 from collections.abc import Mapping, Sequence
@@ -85,8 +86,10 @@ class WorkspaceMcpServer:
 
         """
         try:
-            message = json.loads(line)
-        except json.JSONDecodeError as malformed:
+            # Python accepts NaN and Infinity by default even though JSON does
+            # not. Reject them so this server never emits them in a response.
+            message = json.loads(line, parse_constant=_reject_nonstandard_number)
+        except (json.JSONDecodeError, ValueError) as malformed:
             return json.dumps(
                 _error(None, _PARSE_ERROR, f"The message is not JSON: {malformed}")
             )
@@ -107,17 +110,46 @@ class WorkspaceMcpServer:
             The response object, or ``None`` for a notification.
 
         """
+        # The presence of ``id``, rather than whether its value is truthy, is
+        # what makes a JSON-RPC request expect an answer.  In particular, an
+        # explicit null ID must not accidentally turn a failed request into a
+        # silent notification.
+        is_notification = "id" not in message
         identifier = message.get("id")
+        if message.get("jsonrpc") != _JSONRPC_VERSION:
+            return _reply_or_none(
+                is_notification,
+                None,
+                _INVALID_REQUEST,
+                "This server requires jsonrpc version 2.0.",
+            )
+        if not _valid_identifier(identifier):
+            return _reply_or_none(
+                is_notification,
+                None,
+                _INVALID_REQUEST,
+                "A request ID must be a string, number, or null.",
+            )
         method = message.get("method")
         if not isinstance(method, str):
-            return _error_for(identifier, _INVALID_REQUEST, "A message needs a method.")
+            return _reply_or_none(
+                is_notification, identifier, _INVALID_REQUEST, "A message needs a method."
+            )
         if method.startswith(_NOTIFICATION_PREFIX):
-            # Notifications are one-way by definition, including the
+            # MCP notifications are one-way by definition, including the
             # ``initialized`` one every client sends after the handshake.
             return None
-        params = message.get("params")
-        body = self._body(method, params if isinstance(params, dict) else {})
-        if identifier is None:
+        if "params" in message and not isinstance(message["params"], Mapping):
+            return _reply_or_none(
+                is_notification,
+                identifier,
+                _INVALID_PARAMS,
+                "Parameters must be an object when supplied.",
+            )
+        params = message.get("params", {})
+        assert isinstance(params, Mapping)
+        body = self._body(method, params)
+        if is_notification:
             return None
         return {"jsonrpc": _JSONRPC_VERSION, "id": identifier, **body}
 
@@ -172,8 +204,10 @@ class WorkspaceMcpServer:
         name = params.get("name")
         if not isinstance(name, str) or not name.strip():
             raise _InvalidParamsError("A tool call needs the name of the tool.")
-        supplied = params.get("arguments")
-        arguments: Mapping[str, Any] = supplied if isinstance(supplied, dict) else {}
+        supplied = params.get("arguments", {})
+        if not isinstance(supplied, Mapping):
+            raise _InvalidParamsError("Tool arguments must be an object when supplied.")
+        arguments = supplied
         try:
             text = self._tools.call(name, arguments)
         except ToolFailureError as refused:
@@ -213,9 +247,24 @@ def _error(identifier: object, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": _JSONRPC_VERSION, "id": identifier, **_failure(code, message)}
 
 
-def _error_for(identifier: object, code: int, message: str) -> dict[str, Any] | None:
-    """Return an error response, or nothing when the message was a notification."""
-    return None if identifier is None else _error(identifier, code, message)
+def _valid_identifier(identifier: object) -> bool:
+    """Return whether a JSON value is permitted as a JSON-RPC request ID."""
+    # ``bool`` is an ``int`` in Python but is not a JSON-RPC Number ID.
+    if identifier is None or isinstance(identifier, (str, int)):
+        return not isinstance(identifier, bool)
+    return isinstance(identifier, float) and math.isfinite(identifier)
+
+
+def _reject_nonstandard_number(value: str) -> None:
+    """Reject JavaScript numeric constants that are not valid JSON."""
+    raise ValueError(f"JSON does not permit the numeric constant {value!r}.")
+
+
+def _reply_or_none(
+    is_notification: bool, identifier: object, code: int, message: str
+) -> dict[str, Any] | None:
+    """Return a protocol error unless the malformed message was a notification."""
+    return None if is_notification else _error(identifier, code, message)
 
 
 def build_server(root: Path, budget: Budget | None = None) -> WorkspaceMcpServer:
