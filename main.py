@@ -78,6 +78,12 @@ def main(argv: Sequence[str]) -> int:
     except ConfigurationError as unusable:
         sys.stderr.write(f"{unusable}\n")
         return _MISCONFIGURED
+    except Exception as unexpected:
+        # Settings are normally simple environment parsing, but a malformed
+        # deployment should still receive the documented failure status rather
+        # than an interpreter traceback before logging is configured.
+        sys.stderr.write(f"Agent initialization failed unexpectedly: {unexpected}\n")
+        return _FAILED
     _configure_logging()
     _LOG.info(
         "Starting in %s mode, workspace %s.", settings.mode.value, settings.workspace
@@ -89,6 +95,15 @@ def main(argv: Sequence[str]) -> int:
         return _MISCONFIGURED
     except WorkspaceError as unusable:
         _LOG.error("The workspace could not be used: %s", unusable)
+        return _FAILED
+    except Exception:
+        # A run is an unattended batch job.  Letting an unexpected bug escape
+        # produces a traceback instead of the promised result status, and in
+        # probe mode risks mixing interpreter diagnostics with the answer
+        # artifact.  Expected configuration and workspace failures above keep
+        # their concise messages; retain the traceback for a genuinely novel
+        # failure on stderr while still completing the process contract.
+        _LOG.exception("The run ended unexpectedly.")
         return _FAILED
     if report.answer:
         sys.stdout.write(f"{report.answer}\n")
