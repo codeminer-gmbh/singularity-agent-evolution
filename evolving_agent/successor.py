@@ -13,8 +13,15 @@ import ast
 
 from evolving_agent.workspace import Workspace, WorkspaceError
 
-REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py")
-"""What every iteration's tree carries, whatever else it holds."""
+REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py", "requirements.txt")
+"""Build and runtime inputs that every iteration must retain at its root."""
+
+NONEMPTY_REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py")
+"""Required files that cannot be empty and still describe a runnable image.
+
+An empty requirements file is valid to pip: a future dependency-free successor
+must be allowed to build, provided it retains the file that Docker copies.
+"""
 
 _MAX_SCANNED_BYTES = 1_000_000
 _PYTHON_SUFFIX = ".py"
@@ -41,7 +48,7 @@ def successor_problems(workspace: Workspace) -> tuple[str, ...]:
     ]
     problems.extend(
         f"{required} is empty"
-        for required in REQUIRED_FILES
+        for required in NONEMPTY_REQUIRED_FILES
         if present.get(required) == 0
     )
     problems.extend(_unparsable(workspace, path) for path in sorted(present))
