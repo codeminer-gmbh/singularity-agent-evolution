@@ -50,13 +50,8 @@ _EMPTY_REPLY_NUDGE = (
     "Give the complete answer now, or use a tool if more work is necessary."
 )
 
-_CONTINUES_A_TURN = frozenset({"function_call", _TOOL_RESULT})
-"""The item kinds that only mean anything alongside the rest of their turn.
-
-A tool call and its result refer to each other by an identifier, and either one
-without the other refers to nothing — which every provider rejects. Trimming the
-history therefore cuts back to where a turn starts rather than to a count.
-"""
+_TOOL_CALL = "function_call"
+"""The Responses item kind used for a requested function invocation."""
 
 
 class Replies(Protocol):
@@ -272,19 +267,48 @@ def _arguments(raw: str) -> dict[str, Any] | str:
 
 
 def _recent(conversation: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Return the items carried into the next exchange.
+    """Return a bounded, protocol-valid history for the next exchange.
 
-    The tail is cut back to where a turn begins. A tool call and its result name
-    each other, so a tail that opens on either half of a pair opens on something
-    that refers to an item no longer there — which every provider rejects — and
-    the halves are dropped until what is left starts with a turn of its own.
+    Function calls and their outputs are an inseparable pair.  A simple tail
+    can begin in the output half of a large parallel tool turn; dropping that
+    tail loses all of the research the turn collected.  Instead, bring the
+    matching calls just before the cut forward, then remove every unmatched
+    call or output.  One unusually large tool turn may exceed the nominal
+    limit, deliberately: a complete useful turn is safer and more valuable
+    than an invalid or empty history.
     """
-    if len(conversation) <= _HISTORY_LIMIT + 2:
-        return [dict(item) for item in conversation]
-    tail = list(conversation[-_HISTORY_LIMIT:])
-    while tail and tail[0].get("type") in _CONTINUES_A_TURN:
-        tail.pop(0)
-    return [dict(item) for item in (*conversation[:2], *tail)]
+    opening = [dict(item) for item in conversation[:2]]
+    # Run the pairing check even when no size trim is required.  Usually this
+    # is a no-op, but it prevents a malformed provider/custom history from
+    # becoming the next request merely because it is short.
+    cut = max(len(opening), len(conversation) - _HISTORY_LIMIT)
+    tail = [dict(item) for item in conversation[cut:]]
+    output_ids = {
+        item.get("call_id")
+        for item in tail
+        if item.get("type") == _TOOL_RESULT and isinstance(item.get("call_id"), str)
+    }
+    # A response can ask for many tools at once.  Calls precede all their
+    # outputs, so a count-based cut commonly lands between those two blocks.
+    # Keep only calls that complete an output in the retained suffix.
+    carried_calls = [
+        dict(item)
+        for item in conversation[2:cut]
+        if item.get("type") == _TOOL_CALL and item.get("call_id") in output_ids
+    ]
+    candidate = [*carried_calls, *tail]
+    call_ids = {
+        item.get("call_id")
+        for item in candidate
+        if item.get("type") == _TOOL_CALL and isinstance(item.get("call_id"), str)
+    }
+    paired_ids = call_ids & output_ids
+    return [
+        item
+        for item in [*opening, *candidate]
+        if item.get("type") not in {_TOOL_CALL, _TOOL_RESULT}
+        or item.get("call_id") in paired_ids
+    ]
 
 
 def _short(text: str) -> str:
