@@ -12,7 +12,10 @@ class read, hash or publish a byte from outside it.
 """
 
 import hashlib
+import os
 import shutil
+import stat
+import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -203,7 +206,7 @@ class Workspace:
             ) from unencodable
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            written = path.write_bytes(encoded)
+            written = _replace_text_atomically(path, encoded)
         except OSError as unwritable:
             raise WorkspaceError(
                 f"{relative_path!r} could not be written: {unwritable}"
@@ -306,6 +309,45 @@ class Workspace:
             running.update(entry.relative_path.encode("utf-8"))
             running.update((root / entry.relative_path).read_bytes())
         return running.hexdigest()
+
+
+def _replace_text_atomically(path: Path, encoded: bytes) -> int:
+    """Replace ``path`` only after all of its new bytes are safely staged.
+
+    A model edits source by sending whole files.  Directly opening the
+    destination for writing truncates the previous version before a full disk,
+    interrupted write, or other operating-system failure can be reported.  A
+    sibling temporary file and :func:`os.replace` make that failure leave the
+    last usable version in place instead.  The sibling also guarantees the
+    replacement stays on one filesystem, where ``replace`` is atomic.
+
+    Existing mode bits are retained: a workspace can contain an executable
+    entrypoint as well as Python source, and editing its contents must not make
+    it non-executable.
+    """
+    descriptor: int | None = None
+    temporary = ""
+    try:
+        descriptor, temporary = tempfile.mkstemp(prefix=".evolving-agent-", dir=path.parent)
+        if path.exists():
+            os.fchmod(descriptor, stat.S_IMODE(path.stat().st_mode))
+        with os.fdopen(descriptor, "wb") as staged:
+            descriptor = None  # The file object now owns and closes it.
+            staged.write(encoded)
+            staged.flush()
+            os.fsync(staged.fileno())
+        os.replace(temporary, path)
+        temporary = ""  # The replacement now owns this name.
+        return len(encoded)
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+
 
 
 def _is_skipped(relative: Path) -> bool:
