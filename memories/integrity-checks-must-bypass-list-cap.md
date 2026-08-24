@@ -1,0 +1,1 @@
+`Workspace.entries()` remains capped by default to protect model context, but supports `limit=None` for integrity operations. `Workspace.digest()` and `successor_problems()` must use the uncapped form: otherwise edits or invalid Python files after the first 500 sorted entries are silently missed. Keep user/model-facing list calls on the default cap.

@@ -123,16 +123,23 @@ class Workspace:
             )
         return resolved
 
-    def entries(self) -> tuple[FileEntry, ...]:
-        """Return every file in the tree, sorted, bytecode and metadata aside.
+    def entries(self, *, limit: int | None = _MAX_LISTED_FILES) -> tuple[FileEntry, ...]:
+        """Return workspace files, sorted, bytecode and metadata aside.
+
+        Args:
+            limit: Maximum number of entries for a context-facing listing.
+                ``None`` deliberately removes that cap for internal integrity
+                checks, which must not mistake a file beyond the listing page
+                for one that does not exist.
 
         Returns:
-            One entry per regular file the workspace actually holds, up to the
-            listing limit. Symbolic links are not among them: they are not
-            source, and one pointing out of the tree would otherwise be read as
-            though it were.
+            One entry per regular file that was reached, subject to ``limit``.
+            Symbolic links are not among them: they are not source, and one
+            pointing out of the tree would otherwise be read as though it were.
 
         """
+        if limit is not None and limit < 0:
+            raise ValueError("limit must be non-negative or None")
         root = self._root.resolve()
         if not root.is_dir():
             return ()
@@ -141,14 +148,14 @@ class Workspace:
             relative = path.relative_to(root)
             if _is_skipped(relative):
                 continue
+            if limit is not None and len(found) >= limit:
+                break
             found.append(
                 FileEntry(
                     relative_path=relative.as_posix(),
                     byte_size=path.stat().st_size,
                 )
             )
-            if len(found) == _MAX_LISTED_FILES:
-                break
         return tuple(found)
 
     def is_empty(self) -> bool:
@@ -312,7 +319,10 @@ class Workspace:
         """
         running = hashlib.sha256()
         root = self._root.resolve()
-        for entry in self.entries():
+        # A digest is an integrity primitive, not a model-facing listing:
+        # omitting paths after the first page would incorrectly call edits to
+        # later files "unchanged".
+        for entry in self.entries(limit=None):
             running.update(entry.relative_path.encode("utf-8"))
             running.update((root / entry.relative_path).read_bytes())
         return running.hexdigest()

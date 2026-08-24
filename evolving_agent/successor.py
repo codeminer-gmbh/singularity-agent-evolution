@@ -40,7 +40,10 @@ def successor_problems(workspace: Workspace) -> tuple[str, ...]:
         published, built and started.
 
     """
-    entries = workspace.entries()
+    # Validation is deliberately uncapped.  The normal listing is capped for
+    # model context, but a malformed Python file after that cap still makes a
+    # successor unusable.
+    entries = workspace.entries(limit=None)
     if not entries:
         return ("the workspace is empty; a successor needs a complete source tree",)
     present = {entry.relative_path: entry.byte_size for entry in entries}
