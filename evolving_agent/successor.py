@@ -10,18 +10,30 @@ evaluators are for.
 """
 
 import ast
+import hashlib
 
 from evolving_agent.workspace import Workspace, WorkspaceError
 
-REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py", "requirements.txt")
-"""Build and runtime inputs that every iteration must retain at its root."""
+REQUIRED_FILES: tuple[str, ...] = (
+    "Dockerfile",
+    "main.py",
+    "requirements.txt",
+    "README.md",
+    "RULES.md",
+)
+"""Build, runtime, and externally required source inputs at the root."""
 
-NONEMPTY_REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py")
-"""Required files that cannot be empty and still describe a runnable image.
+NONEMPTY_REQUIRED_FILES: tuple[str, ...] = (
+    "Dockerfile", "main.py", "README.md", "RULES.md"
+)
+"""Required files that cannot be empty and still describe a usable successor.
 
 An empty requirements file is valid to pip: a future dependency-free successor
 must be allowed to build, provided it retains the file that Docker copies.
 """
+
+_RULES_SHA256 = "6a533930963cd95a961be9db9d8402683c9fb1c31beb8a475cd9fe28d978735e"
+"""Digest of the externally immutable runtime contract shipped with this agent."""
 
 _MAX_SCANNED_BYTES = 1_000_000
 _PYTHON_SUFFIX = ".py"
@@ -52,7 +64,28 @@ def successor_problems(workspace: Workspace) -> tuple[str, ...]:
         if present.get(required) == 0
     )
     problems.extend(_unparsable(workspace, path) for path in sorted(present))
+    problems.append(_changed_rules(workspace, present))
     return tuple(problem for problem in problems if problem)
+
+
+def _changed_rules(workspace: Workspace, present: dict[str, int]) -> str:
+    """Report an altered runtime contract before publishing a successor.
+
+    ``RULES.md`` is not ordinary documentation: the experiment requires it to
+    survive byte-for-byte.  Checking its digest here gives a repair round a
+    chance to undo an accidental model edit rather than discovering it only
+    after the next container is built.
+    """
+    if "RULES.md" not in present:
+        # The missing-file diagnostic above is clearer and sufficient.
+        return ""
+    try:
+        contents = workspace.resolve("RULES.md").read_bytes()
+    except (OSError, WorkspaceError) as unreadable:
+        return f"RULES.md could not be read: {unreadable}"
+    if hashlib.sha256(contents).hexdigest() != _RULES_SHA256:
+        return "RULES.md was changed, but the runtime contract is immutable"
+    return ""
 
 
 def _unparsable(workspace: Workspace, relative_path: str) -> str:

@@ -1,0 +1,1 @@
+`successor_problems()` now treats README.md and RULES.md as required nonempty root inputs, and verifies RULES.md's SHA-256 against the shipped immutable contract. This prevents an otherwise parseable successor from deleting the required entry point or silently altering the externally enforced rules; keep the digest in sync only if the external contract itself changes.
