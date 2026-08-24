@@ -16,7 +16,11 @@ that cannot be built.
 """
 
 import logging
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 from evolving_agent.mcp_client import McpClient, McpError, connect
 from evolving_agent.model import ModelClient, ModelUnavailableError
@@ -69,32 +73,36 @@ def run_improvement(settings: AgentSettings) -> RunReport:
     """
     workspace = Workspace(settings.workspace)
     workspace.prepare()
-    restorable = workspace.is_empty()
-    if restorable:
+    if workspace.is_empty():
         copied = workspace.copy_tree_from(settings.source_root)
         _LOG.info(
             "Initialized the workspace with %s files of this agent's source.", copied
         )
-    started_from = workspace.digest()
-    outcome, refusal = _improve(settings, workspace)
-    problems = successor_problems(workspace)
-    if problems:
-        return _restored(
-            settings, workspace, problems, restorable=restorable, refusal=refusal
-        )
-    if workspace.digest() == started_from:
+    # The workspace is often pre-populated by the previous iteration.  Keep a
+    # private copy before handing it to a model: restoring only source_root
+    # would discard that iteration, while declining to restore leaves a broken
+    # image for the next cycle.
+    with _snapshot(workspace) as original:
+        started_from = workspace.digest()
+        outcome, refusal = _improve(settings, workspace)
+        problems = successor_problems(workspace)
+        if problems:
+            return _restored(
+                workspace, original, problems, refusal=refusal
+            )
+        if workspace.digest() == started_from:
+            return RunReport(
+                succeeded=False,
+                answer="No successor was produced: the source is unchanged.",
+                detail=_detail(
+                    "the run left its own source exactly as it found it", outcome, refusal
+                ),
+            )
         return RunReport(
-            succeeded=False,
-            answer="No successor was produced: the source is unchanged.",
-            detail=_detail(
-                "the run left its own source exactly as it found it", outcome, refusal
-            ),
+            succeeded=refusal is None,
+            answer=_improvement_answer(outcome),
+            detail=_detail("a successor was left in the workspace", outcome, refusal),
         )
-    return RunReport(
-        succeeded=refusal is None,
-        answer=_improvement_answer(outcome),
-        detail=_detail("a successor was left in the workspace", outcome, refusal),
-    )
 
 
 def run_probe(settings: AgentSettings) -> RunReport:
@@ -224,31 +232,45 @@ def _repaired(
     return outcome
 
 
+
+@contextmanager
+def _snapshot(workspace: Workspace) -> Iterator[Path]:
+    """Yield a private, complete copy of the eligible workspace source.
+
+    The backup deliberately lives outside the model-visible root.  It therefore
+    cannot be edited by a tool call, copied into the successor, or accidentally
+    included in its build context.  ``copy_tree_from`` uses the same source-file
+    rules as restoration, making the rollback exact for the tree this agent
+    validates and publishes.
+    """
+    try:
+        with tempfile.TemporaryDirectory(prefix="evolving-agent-backup-") as path:
+            backup = Workspace(Path(path))
+            backup.copy_tree_from(workspace.root)
+            yield backup.root
+    except OSError as unavailable:
+        raise WorkspaceError(
+            f"A safe backup of the workspace could not be made: {unavailable}"
+        ) from unavailable
+
 def _restored(
-    settings: AgentSettings,
     workspace: Workspace,
+    original: Path,
     problems: tuple[str, ...],
     *,
-    restorable: bool,
     refusal: str | None,
 ) -> RunReport:
     """Put the source back when the successor cannot be salvaged.
 
-    Restoring is only possible when this run is what filled the workspace: a
-    tree that arrived already populated is somebody else's, and overwriting it
-    would destroy work this agent never did.
+    ``original`` is a private snapshot made before model tools could edit the
+    workspace. It exists for the whole improvement transaction, so a malformed
+    candidate never replaces a previously usable iteration.
     """
     listed = "; ".join(problems)
     _LOG.error("The successor is not usable: %s", listed)
-    if not restorable:
-        return RunReport(
-            succeeded=False,
-            answer="No usable successor was produced.",
-            detail=_with_refusal(f"the successor is not usable: {listed}", refusal),
-        )
     try:
         workspace.clear()
-        restored = workspace.copy_tree_from(settings.source_root)
+        restored = workspace.copy_tree_from(original)
     except WorkspaceError as unrestorable:
         return RunReport(
             succeeded=False,

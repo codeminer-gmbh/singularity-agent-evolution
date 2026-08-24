@@ -90,6 +90,13 @@ def main(argv: Sequence[str]) -> int:
     except WorkspaceError as unusable:
         _LOG.error("The workspace could not be used: %s", unusable)
         return _FAILED
+    except Exception:
+        # A tool, endpoint, or filesystem implementation can still fail in a
+        # way its narrower boundary did not anticipate.  Preserve the runtime
+        # contract (notably probe stdout) instead of leaking a traceback and
+        # an implementation-dependent exit status to the orchestrator.
+        _LOG.exception("The run ended unexpectedly.")
+        return _FAILED
     if report.answer:
         sys.stdout.write(f"{report.answer}\n")
         sys.stdout.flush()
