@@ -1,0 +1,1 @@
+`Workspace.entries()` is deliberately capped at 500 for model context, so it must not be used for correctness checks. `Workspace.digest()` now walks all contained, non-skipped files itself and length-prefixes path/content bytes; keep it independent of presentation limits when changing workspace traversal.

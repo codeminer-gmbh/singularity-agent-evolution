@@ -305,16 +305,42 @@ class Workspace:
     def digest(self) -> str:
         """Return one value that changes whenever the tree's content changes.
 
+        This intentionally does *not* use :meth:`entries`.  A listing has a
+        finite size so it can safely be shown to a model, whereas a digest is
+        the correctness check deciding whether an improvement actually left a
+        successor.  In particular, a change after the first 500 files must not
+        be mistaken for an unchanged source tree.
+
         Returns:
-            A hexadecimal digest over every path and every byte in the tree, so
-            a run that changed nothing can be told from one that did.
+            A hexadecimal digest over every eligible path and every byte in the
+            tree, so a run that changed nothing can be told from one that did.
+
+        Raises:
+            WorkspaceError: If a file that belongs in the digest cannot be
+                read.
 
         """
         running = hashlib.sha256()
         root = self._root.resolve()
-        for entry in self.entries():
-            running.update(entry.relative_path.encode("utf-8"))
-            running.update((root / entry.relative_path).read_bytes())
+        for path in _contained_paths(root):
+            relative = path.relative_to(root)
+            if _is_skipped(relative):
+                continue
+            try:
+                content = path.read_bytes()
+            except OSError as unreadable:
+                raise WorkspaceError(
+                    f"{relative.as_posix()!r} could not be read for the workspace "
+                    f"digest: {unreadable}"
+                ) from unreadable
+            # Length prefixes make the digest an unambiguous encoding of the
+            # sequence: without them, different path/content boundaries could
+            # produce the same input bytes to SHA-256.
+            encoded_path = relative.as_posix().encode("utf-8")
+            running.update(len(encoded_path).to_bytes(8, "big"))
+            running.update(encoded_path)
+            running.update(len(content).to_bytes(8, "big"))
+            running.update(content)
         return running.hexdigest()
 
 
