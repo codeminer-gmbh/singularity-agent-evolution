@@ -54,10 +54,23 @@ class WorkspaceTools:
             ToolDefinition(
                 name="list_files",
                 description=(
-                    "List every file in the workspace with its size in bytes. "
-                    "Takes no arguments."
+                    "List workspace files with their sizes. Results are a bounded "
+                    "page; when a continuation cursor is shown, pass it as `after` "
+                    "to continue after that path."
                 ),
-                input_schema={"type": "object", "properties": {}, "required": []},
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "after": {
+                            "type": "string",
+                            "description": (
+                                "Optional continuation cursor: resume after this "
+                                "previously listed path."
+                            ),
+                        }
+                    },
+                    "required": [],
+                },
             ),
             ToolDefinition(
                 name="read_file",
@@ -174,20 +187,33 @@ class WorkspaceTools:
             raise ToolFailureError(str(refused)) from refused
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
-        """Return the workspace's files, one per line, with their sizes."""
-        del arguments
-        entries = self._workspace.entries()
+        """Return one bounded, resumable page of the workspace file listing."""
+        after = _optional_text_argument(arguments, "after")
+        entries = self._workspace.entries(after=after)
         if not entries:
-            return "The workspace is empty."
-        listing = "\n".join(
-            f"{entry.relative_path} ({entry.byte_size} bytes)" for entry in entries
-        )
-        if len(listing) <= _MAX_LISTING_CHARACTERS:
-            return listing
-        return (
-            f"{listing[:_MAX_LISTING_CHARACTERS]}\n"
-            f"... [truncated at {_MAX_LISTING_CHARACTERS} characters]"
-        )
+            return "The workspace is empty." if after is None else "No files follow that cursor."
+
+        lines: list[str] = []
+        last_path: str | None = None
+        for entry in entries:
+            line = f"{entry.relative_path} ({entry.byte_size} bytes)"
+            # Keep room for the continuation instruction, which is the point
+            # of paging rather than silently dropping inaccessible paths.
+            if lines and len("\n".join((*lines, line))) > _MAX_LISTING_CHARACTERS:
+                break
+            lines.append(line)
+            last_path = entry.relative_path
+        assert last_path is not None
+        has_more = len(lines) < len(entries)
+        if len(entries) == 500 and not has_more:
+            # ``entries`` is deliberately bounded; probe only the next page
+            # to distinguish an exactly-full final page from a continuation.
+            has_more = bool(self._workspace.entries(after=last_path))
+        if has_more:
+            lines.append(
+                f"... [more files; call list_files with after={last_path!r}]"
+            )
+        return "\n".join(lines)
 
     def _read_file(self, arguments: Mapping[str, Any]) -> str:
         """Return one file's text."""
@@ -237,6 +263,15 @@ class WorkspaceTools:
                 f"--- stderr ---\n{result.stderr}",
             )
         )
+
+
+def _optional_text_argument(
+    arguments: Mapping[str, Any], name: str
+) -> str | None:
+    """Return an optional nonblank text argument, if the caller supplied it."""
+    if name not in arguments:
+        return None
+    return _text_argument(arguments, name)
 
 
 def _text_argument(

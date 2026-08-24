@@ -141,15 +141,19 @@ class Workspace:
                 ) from unreadable
             yield FileEntry(relative.as_posix(), byte_size)
 
-    def entries(self) -> tuple[FileEntry, ...]:
-        """Return a bounded, sorted preview of regular files in the tree.
+    def entries(self, *, after: str | None = None) -> tuple[FileEntry, ...]:
+        """Return one bounded, sorted preview of regular files in the tree.
 
+        ``after`` is an exclusive filename cursor, permitting a model-facing
+        listing to resume without collecting an unbounded tree in memory.
         The limit protects the model context. Code that makes a correctness
         decision must use :meth:`iter_entries` instead, so a file after this
         preview cannot evade validation or change detection.
         """
         found: list[FileEntry] = []
         for entry in self.iter_entries():
+            if after is not None and entry.relative_path <= after:
+                continue
             found.append(entry)
             if len(found) == _MAX_LISTED_FILES:
                 break
