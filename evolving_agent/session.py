@@ -243,6 +243,14 @@ class ToolAgentSession:
         except McpError as broken:
             _LOG.warning("Step %s: the tool boundary failed: %s", step, broken)
             return f"[error] {broken}"
+        except Exception as unexpected:
+            # The in-process boundary normally converts tool failures to an
+            # error outcome, but an implementation defect or a future client
+            # can still raise.  Treat it as an observation: abandoning the
+            # whole session would lose both the model's chance to recover and
+            # improvement mode's validation/restore path.
+            _LOG.exception("Step %s: tool call raised unexpectedly", step)
+            return f"[error] the tool call failed unexpectedly: {unexpected}"
         text = outcome.text[:_OBSERVATION_LIMIT] or "(no output)"
         return f"[error] {text}" if outcome.is_error else text
 
