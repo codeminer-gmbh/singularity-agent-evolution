@@ -54,8 +54,9 @@ class WorkspaceTools:
             ToolDefinition(
                 name="list_files",
                 description=(
-                    "List every file in the workspace with its size in bytes. "
-                    "Takes no arguments."
+                    "List workspace files with their sizes in bytes. The result "
+                    "explicitly says when either its file or character preview is "
+                    "truncated. Takes no arguments."
                 ),
                 input_schema={"type": "object", "properties": {}, "required": []},
             ),
@@ -176,18 +177,23 @@ class WorkspaceTools:
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
         """Return the workspace's files, one per line, with their sizes."""
         del arguments
-        entries = self._workspace.entries()
+        entries, omitted_files = self._workspace.preview_entries()
         if not entries:
             return "The workspace is empty."
         listing = "\n".join(
             f"{entry.relative_path} ({entry.byte_size} bytes)" for entry in entries
         )
-        if len(listing) <= _MAX_LISTING_CHARACTERS:
-            return listing
-        return (
-            f"{listing[:_MAX_LISTING_CHARACTERS]}\n"
-            f"... [truncated at {_MAX_LISTING_CHARACTERS} characters]"
-        )
+        notices: list[str] = []
+        if omitted_files:
+            notices.append(
+                "... [file preview truncated after 500 files; additional files exist]"
+            )
+        if len(listing) > _MAX_LISTING_CHARACTERS:
+            listing = listing[:_MAX_LISTING_CHARACTERS]
+            notices.append(
+                f"... [character preview truncated at {_MAX_LISTING_CHARACTERS} characters]"
+            )
+        return "\n".join((listing, *notices))
 
     def _read_file(self, arguments: Mapping[str, Any]) -> str:
         """Return one file's text."""

@@ -1,0 +1,1 @@
+Model-facing file listings are deliberately bounded. Never silently present the first N paths as a complete tree: `Workspace.preview_entries()` returns `(entries, omitted_files)`, and both the list-files tool and opening prompt must label file and character truncation. Correctness logic must continue to use unbounded `iter_entries()`.

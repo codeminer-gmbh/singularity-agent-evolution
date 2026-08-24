@@ -35,6 +35,8 @@ from evolving_agent.workspace import Workspace, WorkspaceError
 
 _LOG = logging.getLogger(__name__)
 
+_MAX_OPENING_LISTING_CHARACTERS = 8_000
+
 _MAX_REPAIR_ROUNDS = 2
 """How many times a broken successor is handed back to be fixed.
 
@@ -312,13 +314,25 @@ def _final_answer(
 
 
 def _listing(workspace: Workspace) -> str:
-    """Return the workspace's files as the opening message shows them."""
-    entries = workspace.entries()
+    """Return a bounded, honestly labelled tree preview for the opening prompt."""
+    entries, omitted_files = workspace.preview_entries()
     if not entries:
         return "(the workspace is empty)"
-    return "\n".join(
+    listing = "\n".join(
         f"  {entry.relative_path} ({entry.byte_size} bytes)" for entry in entries
     )
+    notices: list[str] = []
+    if omitted_files:
+        notices.append(
+            "  ... [file preview stopped after 500 files; additional files exist]"
+        )
+    if len(listing) > _MAX_OPENING_LISTING_CHARACTERS:
+        listing = listing[:_MAX_OPENING_LISTING_CHARACTERS]
+        notices.append(
+            "  ... [character preview truncated at "
+            f"{_MAX_OPENING_LISTING_CHARACTERS} characters]"
+        )
+    return "\n".join((listing, *notices))
 
 
 def _improvement_answer(outcome: SessionOutcome | None) -> str:

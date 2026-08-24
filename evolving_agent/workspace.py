@@ -141,19 +141,31 @@ class Workspace:
                 ) from unreadable
             yield FileEntry(relative.as_posix(), byte_size)
 
-    def entries(self) -> tuple[FileEntry, ...]:
-        """Return a bounded, sorted preview of regular files in the tree.
+    def preview_entries(self) -> tuple[tuple[FileEntry, ...], bool]:
+        """Return a finite listing and whether eligible files were omitted.
 
-        The limit protects the model context. Code that makes a correctness
-        decision must use :meth:`iter_entries` instead, so a file after this
-        preview cannot evade validation or change detection.
+        A bounded listing used to silently look like a complete tree.  That is
+        especially harmful to an improvement agent: it may confidently edit
+        one of the first files while a required build input lies just beyond
+        the preview.  Looking one entry past the limit makes the bound explicit
+        without walking an arbitrarily large tree merely to count it.
         """
         found: list[FileEntry] = []
         for entry in self.iter_entries():
-            found.append(entry)
             if len(found) == _MAX_LISTED_FILES:
-                break
-        return tuple(found)
+                return tuple(found), True
+            found.append(entry)
+        return tuple(found), False
+
+    def entries(self) -> tuple[FileEntry, ...]:
+        """Return a bounded, sorted preview of regular files in the tree.
+
+        Prefer :meth:`preview_entries` for a user-visible listing: it reports
+        whether the preview omitted paths. Code that makes a correctness
+        decision must use :meth:`iter_entries` instead, so a file after this
+        preview cannot evade validation or change detection.
+        """
+        return self.preview_entries()[0]
 
     def is_empty(self) -> bool:
         """Report whether the tree holds no file worth improving on."""
@@ -176,7 +188,7 @@ class Workspace:
         return text
 
     def write_text(self, relative_path: str, content: str) -> int:
-        """Write one file, creating the directories it needs."""
+        """Write one file, creating the directories it needs and reporting bytes."""
         path = self.resolve(relative_path)
         try:
             encoded = content.encode("utf-8")
