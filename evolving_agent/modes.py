@@ -110,8 +110,8 @@ def run_probe(settings: AgentSettings) -> RunReport:
     workspace = Workspace(settings.workspace)
     workspace.prepare()
     deadline = Deadline(settings.time_budget_seconds)
-    model = ModelClient(settings.model)
     try:
+        model = ModelClient(settings.model)
         session = _session(model, connect(workspace.root, deadline), deadline, settings)
         outcome = session.run(
             instructions=probe_instructions(),

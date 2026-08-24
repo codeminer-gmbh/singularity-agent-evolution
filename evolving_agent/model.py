@@ -173,12 +173,21 @@ class ModelClient:
         # assigned a long value, and passing one inline here would read as one.
         key = access.credential or _NO_CREDENTIAL
         self._access = access
-        self._client = OpenAI(
-            api_key=key,
-            base_url=access.base_url,
-            timeout=float(access.timeout_seconds),
-            max_retries=RETRIES,
-        )
+        try:
+            self._client = OpenAI(
+                api_key=key,
+                base_url=access.base_url,
+                timeout=float(access.timeout_seconds),
+                max_retries=RETRIES,
+            )
+        except (OpenAIError, ValueError) as unavailable:
+            # A malformed endpoint can fail before the first request reaches
+            # ``reply``.  Treat it like every other unavailable model so both
+            # modes return their promised report instead of leaking a traceback.
+            raise ModelUnavailableError(
+                f"The model client for {self.endpoint} could not be configured: "
+                f"{unavailable}"
+            ) from unavailable
 
     @property
     def endpoint(self) -> str:
