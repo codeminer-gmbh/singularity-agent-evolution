@@ -251,6 +251,16 @@ class ToolAgentSession:
         except McpError as broken:
             _LOG.warning("Step %s: the tool boundary failed: %s", step, broken)
             return f"[error] {broken}"
+        except Exception as broken:
+            # The in-process MCP server normally converts implementation
+            # failures into an error outcome.  Keep that containment at this
+            # boundary too: an alternate client or a future tool must not turn
+            # one failed step into a lost probe answer or an unrestored tree.
+            _LOG.exception("Step %s: tool %s crashed", step, call.name)
+            return (
+                "[error] the tool call crashed "
+                f"({type(broken).__name__}: {broken}); try a different step"
+            )
         text = outcome.text[:_OBSERVATION_LIMIT] or "(no output)"
         return f"[error] {text}" if outcome.is_error else text
 
