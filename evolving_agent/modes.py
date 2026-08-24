@@ -273,13 +273,17 @@ def _final_answer(
         "The session ended because %s; asking for a final answer.", outcome.reason
     )
     try:
-        reply = model.reply(
-            conversation=[
-                {"role": "system", "content": probe_instructions()},
-                {"role": "user", "content": probe_opening(settings.task)},
-                {"role": "user", "content": final_answer_request()},
-            ]
-        )
+        # Keep the tool observations from the session.  Starting a fresh
+        # conversation here used to make a step-limited probe answer the
+        # original question blind, discarding precisely the research it spent
+        # its steps collecting.  Older/custom SessionOutcome producers may not
+        # provide a history, so retain a complete opening as a safe fallback.
+        conversation = list(outcome.conversation) or [
+            {"role": "system", "content": probe_instructions()},
+            {"role": "user", "content": probe_opening(settings.task)},
+        ]
+        conversation.append({"role": "user", "content": final_answer_request()})
+        reply = model.reply(conversation=conversation)
     except ModelUnavailableError as unreachable:
         return RunReport(
             succeeded=False, answer="", detail=f"{outcome.reason}; {unreachable}"

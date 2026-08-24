@@ -82,12 +82,19 @@ class Tools(Protocol):
 
 @dataclass(frozen=True)
 class SessionOutcome:
-    """How one session ended and what it says it achieved."""
+    """How one session ended, what it says it achieved, and its usable context.
+
+    ``conversation`` is the bounded, protocol-valid history available when a
+    probe needs one final answer after its tool-step limit.  It is deliberately
+    not a log: keeping paired function calls and outputs lets the model use the
+    evidence it already gathered rather than restarting from the question.
+    """
 
     finished: bool
     summary: str
     steps: int
     reason: str
+    conversation: tuple[Mapping[str, Any], ...] = ()
 
 
 class Deadline:
@@ -168,6 +175,7 @@ class ToolAgentSession:
                     summary="",
                     steps=steps,
                     reason="the time budget ran out",
+                    conversation=tuple(_recent(conversation)),
                 )
             steps += 1
             reply = self._model.reply(
@@ -180,6 +188,7 @@ class ToolAgentSession:
                     summary=reply.text,
                     steps=steps,
                     reason="the agent reported that the work was done",
+                    conversation=tuple(_recent(conversation)),
                 )
             # The turn goes back as the model made it — the calls it asked for
             # and the reasoning behind them — and each result follows, carrying
@@ -198,6 +207,7 @@ class ToolAgentSession:
             summary="",
             steps=steps,
             reason=f"the step limit of {self._max_steps} was reached",
+            conversation=tuple(_recent(conversation)),
         )
 
     def _observe(self, step: int, call: ToolCall) -> str:
