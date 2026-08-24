@@ -1,0 +1,1 @@
+`Workspace.digest()` decides whether an improvement actually changed the successor. Keep its byte stream structurally unambiguous: length-prefix each relative path and its contents. Raw concatenation collides trivially (`a` + `bc` versus `ab` + `c`) and can falsely reject a real edit as unchanged.

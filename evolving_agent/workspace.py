@@ -313,8 +313,17 @@ class Workspace:
         running = hashlib.sha256()
         root = self._root.resolve()
         for entry in self.entries():
-            running.update(entry.relative_path.encode("utf-8"))
-            running.update((root / entry.relative_path).read_bytes())
+            # Paths and content need explicit boundaries.  Concatenating their
+            # bytes would make, for example, ``a`` + ``bc`` indistinguishable
+            # from ``ab`` + ``c``.  The digest controls whether an improvement
+            # is published, so that structural ambiguity must not turn a real
+            # edit into a false "source is unchanged" result.
+            relative = entry.relative_path.encode("utf-8")
+            content = (root / entry.relative_path).read_bytes()
+            running.update(len(relative).to_bytes(8, "big"))
+            running.update(relative)
+            running.update(len(content).to_bytes(8, "big"))
+            running.update(content)
         return running.hexdigest()
 
 
