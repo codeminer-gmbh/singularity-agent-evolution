@@ -1,0 +1,1 @@
+`main.main` is the final runtime boundary. Keep its broad `Exception` handler after the expected configuration/workspace cases: provider and protocol libraries can raise outside their documented wrappers. It must log the traceback to stderr, return status 1, and never put diagnostics on probe stdout.

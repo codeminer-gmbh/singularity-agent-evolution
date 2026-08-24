@@ -90,6 +90,13 @@ def main(argv: Sequence[str]) -> int:
     except WorkspaceError as unusable:
         _LOG.error("The workspace could not be used: %s", unusable)
         return _FAILED
+    except Exception:  # Last-resort boundary: never replace a probe artifact with a traceback.
+        # A provider, subprocess, or protocol library can fail outside the
+        # narrow exceptions its wrapper promises.  The external contract still
+        # requires a normal failed run, and a traceback belongs exclusively in
+        # diagnostics rather than leaking onto probe standard output.
+        _LOG.exception("The agent stopped unexpectedly.")
+        return _FAILED
     if report.answer:
         sys.stdout.write(f"{report.answer}\n")
         sys.stdout.flush()
