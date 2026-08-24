@@ -163,14 +163,20 @@ class Workspace:
         path = self.resolve(relative_path)
         if not path.is_file():
             raise WorkspaceError(f"{relative_path!r} is not a file in the workspace.")
+        # Read one sentinel byte beyond the advertised limit rather than using
+        # ``read_bytes`` and slicing afterward.  Workspaces are model-writable;
+        # a multi-gigabyte file must not turn a request for a small preview into
+        # an equally large allocation in the agent process.
         try:
-            content = path.read_bytes()
+            with path.open("rb") as readable:
+                content = readable.read(max_bytes + 1)
         except OSError as unreadable:
             raise WorkspaceError(
                 f"{relative_path!r} could not be read: {unreadable}"
             ) from unreadable
+        truncated = len(content) > max_bytes
         text = content[:max_bytes].decode("utf-8", errors="replace")
-        if len(content) > max_bytes:
+        if truncated:
             return f"{text}\n... [truncated at {max_bytes} bytes]"
         return text
 
@@ -302,9 +308,27 @@ class Workspace:
         """
         running = hashlib.sha256()
         root = self._root.resolve()
-        for entry in self.entries():
-            running.update(entry.relative_path.encode("utf-8"))
-            running.update((root / entry.relative_path).read_bytes())
+        # ``entries`` deliberately has a presentation limit.  It must not be
+        # used here: otherwise an edit to file 501 is reported as no successor
+        # at all.  Stream each file as well, since a digest is bookkeeping and
+        # should not make the process retain arbitrary workspace-sized data.
+        for path in _contained_paths(root):
+            relative = path.relative_to(root)
+            if _is_skipped(relative):
+                continue
+            encoded_path = relative.as_posix().encode("utf-8")
+            # Length prefixes make distinct sequences of paths and contents
+            # unambiguous (for example, ``a`` + ``bc`` versus ``ab`` + ``c``).
+            running.update(len(encoded_path).to_bytes(8, "big"))
+            running.update(encoded_path)
+            try:
+                with path.open("rb") as source:
+                    while block := source.read(64_000):
+                        running.update(block)
+            except OSError as unreadable:
+                raise WorkspaceError(
+                    f"{relative.as_posix()!r} could not be hashed: {unreadable}"
+                ) from unreadable
         return running.hexdigest()
 
 

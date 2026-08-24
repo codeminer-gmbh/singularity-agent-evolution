@@ -1,0 +1,1 @@
+Workspace digest intentionally walks all non-metadata files rather than the capped `entries()` listing, and streams file contents. This prevents edits beyond the listing cap from being falsely reported as an unchanged successor and avoids workspace-sized allocations. `read_text` likewise reads only its limit plus one sentinel byte.
