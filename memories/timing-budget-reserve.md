@@ -1,0 +1,1 @@
+Mode budgets are checked before an exchange, but a model exchange already in flight can run through its per-request timeout. Keep `time_budget_seconds + model_timeout_seconds` strictly below the external mode deadline. The current 6800/360 improvement and 3300/240 probe settings deliberately use the available two-hour/one-hour windows while retaining 40/60 seconds for shutdown.

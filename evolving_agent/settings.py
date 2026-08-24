@@ -1,16 +1,16 @@
 """What one agent run was asked to do, read from the environment it starts in.
 
-Two kinds of setting arrive here. The run — the mode, the task, the workspace —
-comes from whoever started the container. The model comes from the ordinary
-OpenAI environment: ``OPENAI_API_KEY``, ``OPENAI_BASE_URL`` when the endpoint is
-not OpenAI's own, and ``OPENAI_MODEL``. Those are the names every OpenAI client
-already reads, which is what lets this image run under an orchestrator, under
-``docker run``, or on a laptop against a local server.
+The run — its mode, task, and workspace — comes from whoever started the
+container. The model comes from the ordinary OpenAI environment:
+``OPENAI_API_KEY``, ``OPENAI_BASE_URL`` when the endpoint is not OpenAI's own,
+and ``OPENAI_MODEL``. Those are the names every OpenAI client already reads,
+which is what lets this image run under an orchestrator, under ``docker run``,
+or on a laptop against a local server.
 
-Timing is a property of the image rather than of a run, and differs per mode: an
-improvement run has an hour and a half, a probe forty minutes. A run that is
-killed at its deadline produces nothing at all, so each budget leaves room for
-the exchange still in flight when it runs out.
+Timing is a property of the image rather than of a run. The agent uses nearly
+all of the hour available to a probe and the two hours available to an
+improvement, while reserving enough wall time for the one model request that
+may already be in flight when its own budget expires.
 """
 
 import os
@@ -60,37 +60,29 @@ class ModeTiming:
 
 TIMING: Mapping[AgentMode, ModeTiming] = {
     AgentMode.IMPROVE: ModeTiming(
-        time_budget_seconds=5400, model_timeout_seconds=360, max_steps=40
+        # The runtime stops us at about 7,200 seconds.  A model request may be
+        # entered immediately before this budget expires, so leave 400 seconds
+        # for its 360-second timeout and process shutdown.
+        time_budget_seconds=6800, model_timeout_seconds=360, max_steps=40
     ),
     AgentMode.PROBE: ModeTiming(
-        time_budget_seconds=2400, model_timeout_seconds=240, max_steps=12
+        # Likewise, fit one 240-second final request inside the roughly
+        # 3,600-second probe deadline, with a minute for shutdown overhead.
+        time_budget_seconds=3300, model_timeout_seconds=240, max_steps=12
     ),
 }
 """What each mode runs under.
 
-The deployment stops an improvement container after 7200 seconds and a probe
-after 3600. Each budget above is set well inside its own deadline, because a
-session stops taking new steps when the budget is spent but the exchange under
-way still runs to its timeout, and one more exchange may follow it. What a run
-cannot also overrun by is a command: the tools are given this budget and bound
-every command to what is left of it, so the only thing that outlives the budget
-is the exchange in flight and the one after it.
-``tests/agent/test_settings.py`` holds the numbers to that.
+The deployment stops an improvement container after about two hours and a
+probe after about one hour. A session checks this budget before starting each
+exchange, but an exchange already started cannot be interrupted safely. Each
+budget therefore leaves room for that final request at the corresponding model
+timeout. Commands receive the same shared budget and cannot use this reserve.
 
 The model timeout is what a *reasoning* model has to answer one exchange in,
-not what a round trip costs, and it is the number this image has been wrong
-about twice. A probe was first given fifteen seconds against a deadline read
-off the wrong setting entirely; every exchange of every probe timed out, both
-attempts of it, so probe runs produced nothing and the cycles that depend on
-them — test generation first — had no evidence to go on. Forty-five seconds
-against a hundred-second budget was the same mistake made smaller: still
-minutes where a reasoning model with tools in front of it wants tens of
-minutes. So the deadlines themselves moved. A probe container is started under
-``MAX_TEST_RUN_SECONDS`` and an improvement container under
-``MAX_IMPROVEMENT_RUN_SECONDS``, which the deployment now defaults to an hour
-and two hours; the budgets here are what fits inside those with room for the
-exchanges that outlive them. Being generous costs a stalled run held longer.
-Being mean cost every run there was.
+not what a round trip costs. It must be long enough for a model to inspect and
+use tools, but the total budget must still leave room for it at the runtime
+boundary.
 """
 
 
