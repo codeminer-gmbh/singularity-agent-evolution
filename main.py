@@ -90,6 +90,19 @@ def main(argv: Sequence[str]) -> int:
     except WorkspaceError as unusable:
         _LOG.error("The workspace could not be used: %s", unusable)
         return _FAILED
+    except Exception as unexpected:
+        # A provider, filesystem, or future implementation failure must not
+        # turn into an unreported crash.  In particular, probe stdout is an
+        # answer-only channel, so keep this diagnostic on the logger's stderr
+        # stream and retain the ordinary failed-run status.  Deliberately do
+        # not catch BaseException: interruption and process termination still
+        # need their normal semantics.
+        _LOG.exception(
+            "The run ended unexpectedly (%s): %s",
+            type(unexpected).__name__,
+            unexpected,
+        )
+        return _FAILED
     if report.answer:
         sys.stdout.write(f"{report.answer}\n")
         sys.stdout.flush()
