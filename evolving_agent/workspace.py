@@ -163,14 +163,20 @@ class Workspace:
         path = self.resolve(relative_path)
         if not path.is_file():
             raise WorkspaceError(f"{relative_path!r} is not a file in the workspace.")
+        # Read one byte past the published limit rather than using
+        # ``read_bytes`` and slicing afterwards.  A model can name a multi-gigabyte
+        # file; reading all of it merely to discover it is too large would let a
+        # single read request exhaust the agent before it can report truncation.
         try:
-            content = path.read_bytes()
+            with path.open("rb") as readable:
+                content = readable.read(max_bytes + 1)
         except OSError as unreadable:
             raise WorkspaceError(
                 f"{relative_path!r} could not be read: {unreadable}"
             ) from unreadable
+        truncated = len(content) > max_bytes
         text = content[:max_bytes].decode("utf-8", errors="replace")
-        if len(content) > max_bytes:
+        if truncated:
             return f"{text}\n... [truncated at {max_bytes} bytes]"
         return text
 

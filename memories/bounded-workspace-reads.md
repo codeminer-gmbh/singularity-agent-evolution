@@ -1,0 +1,1 @@
+`Workspace.read_text` now opens files in binary mode and reads only `max_bytes + 1`, preserving its truncation marker while avoiding an unbounded `read_bytes()` allocation on very large files. Keep this bounded-read pattern if changing file tools; command output collection remains a separate potential resource-boundary concern.
