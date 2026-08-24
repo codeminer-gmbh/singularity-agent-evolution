@@ -1,23 +1,33 @@
 """Whether what an improvement run left behind is a usable next iteration.
 
 The orchestrator packages whatever the workspace holds and builds it. Nothing
-between here and that build reads the tree for the model, so a syntax error
-costs a whole cycle and fails a smoke test nobody learns anything from. The
-checks below are the ones the tree will face later, applied while there is still
-budget to fix them: it holds what a container needs, and its Python parses. What
-the successor *does* is not judged here; that is what the experiment's tests and
-evaluators are for.
+between here and that build reads the tree for the model, so a missing build
+input or syntax error costs a whole cycle and fails a smoke test nobody learns
+anything from. The checks below are the ones the tree will face later, applied
+while there is still budget to fix them: it holds the source and build metadata
+a container needs, and its Python parses. What the successor *does* is not
+judged here; that is what the experiment's tests and evaluators are for.
 """
 
 import ast
 
 from evolving_agent.workspace import Workspace, WorkspaceError
 
-REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py")
-"""What every iteration's tree carries, whatever else it holds.
+REQUIRED_FILES: tuple[str, ...] = (
+    "Dockerfile",
+    "main.py",
+    "requirements.txt",
+    "README.md",
+    "RULES.md",
+)
+"""Root-level files every complete iteration carries.
 
-The external runtime requires exactly these two names, and the container it
-starts runs the entrypoint the first one names.
+``Dockerfile`` currently copies ``requirements.txt`` before it can build, while
+``main.py`` is the configured entry point.  The two documents are operational
+rather than cosmetic: README is the next iteration's required starting point,
+and RULES states the externally enforced contract it must preserve.  Checking
+them here turns an accidental deletion into a repairable issue rather than a
+failed build or an agent that starts its next cycle without its instructions.
 """
 
 _MAX_SCANNED_BYTES = 1_000_000
