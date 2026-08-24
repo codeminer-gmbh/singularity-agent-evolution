@@ -12,6 +12,7 @@ still running when the orchestrator stops the container takes the whole run's
 answer with it, and the agent is the only thing in a position to see that coming.
 """
 
+import codecs
 import os
 import signal
 import subprocess  # noqa: S404 - running commands is this module's purpose
@@ -146,19 +147,26 @@ class CommandRunner:
         stdout.start()
         stderr.start()
         timed_out = False
+        # Cleanup has one shared, budget-aware allowance.  In particular, a
+        # command that consumes the run's final seconds must not buy another
+        # ten seconds by leaving children holding its output pipes.
+        cleanup_until: float | None = None
         try:
             started.wait(timeout=limit)
         except subprocess.TimeoutExpired:
             timed_out = True
+            cleanup_until = time.monotonic() + self._cleanup_seconds()
             _stop_process_group(started)
-            started.wait()
+            _wait_for_exit(started, _remaining_until(cleanup_until))
         # A normally exited parent can leave a background child holding a pipe.
         # It is no different to a timeout from the agent's point of view: do
         # not wait forever for output that can never be useful.
-        if not _join_drains((stdout, stderr), _SHUTDOWN_SECONDS):
+        if cleanup_until is None:
+            cleanup_until = time.monotonic() + self._cleanup_seconds()
+        if not _join_drains((stdout, stderr), _remaining_until(cleanup_until)):
             timed_out = True
             _stop_process_group(started)
-            _join_drains((stdout, stderr), _SHUTDOWN_SECONDS)
+            _join_drains((stdout, stderr), _remaining_until(cleanup_until))
         captured_stdout = stdout.text()
         captured_stderr = stderr.text()
         if timed_out:
@@ -180,6 +188,12 @@ class CommandRunner:
         """Return one captured stream, cut to the length a model is given."""
         return _bounded_text(stream, self._output_limit)
 
+    def _cleanup_seconds(self) -> float:
+        """Return the post-command time available without overrunning a run."""
+        if self._budget is None:
+            return _SHUTDOWN_SECONDS
+        return min(_SHUTDOWN_SECONDS, self._budget.remaining())
+
 
 class _StreamDrain:
     """Drain one subprocess pipe without retaining its unbounded contents."""
@@ -190,6 +204,10 @@ class _StreamDrain:
         self._parts: list[str] = []
         self._length = 0
         self._truncated = False
+        # ``TextIOWrapper.read(n)`` can wait for all n characters.  Read from
+        # its buffered binary stream instead: a parent may have printed useful
+        # output and exited while a descendant still holds the pipe open.
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._thread = threading.Thread(target=self._read, daemon=True)
 
     def start(self) -> None:
@@ -206,21 +224,43 @@ class _StreamDrain:
         return f"{text}\n... [truncated at {self._limit} characters]"
 
     def _read(self) -> None:
-        while chunk := self._stream.read(_READ_CHUNK_CHARACTERS):
-            remaining = self._limit - self._length
-            if remaining > 0:
-                kept = chunk[:remaining]
-                self._parts.append(kept)
-                self._length += len(kept)
-            if len(chunk) > remaining:
-                self._truncated = True
+        binary_stream = self._stream.buffer
+        while chunk := binary_stream.read1(_READ_CHUNK_CHARACTERS):
+            self._keep(self._decoder.decode(chunk))
+        self._keep(self._decoder.decode(b"", final=True))
+
+    def _keep(self, chunk: str) -> None:
+        """Keep this decoded chunk's prefix while continuing to drain it."""
+        remaining = self._limit - self._length
+        if remaining > 0:
+            kept = chunk[:remaining]
+            self._parts.append(kept)
+            self._length += len(kept)
+        if len(chunk) > remaining:
+            self._truncated = True
+
+
+def _remaining_until(until: float) -> float:
+    """Return the remaining part of one shared cleanup allowance."""
+    return max(0.0, until - time.monotonic())
+
+
+def _wait_for_exit(started: "subprocess.Popen[str]", timeout: float) -> None:
+    """Reap a stopped process when possible, without extending cleanup."""
+    try:
+        started.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # SIGKILL normally makes this instantaneous.  If the kernel cannot
+        # reap it yet, the bounded daemon pipe readers let the agent report on
+        # time rather than waiting indefinitely.
+        pass
 
 
 def _join_drains(drains: Sequence[_StreamDrain], timeout: float) -> bool:
     """Join pipe readers, sharing one small shutdown allowance between them."""
     until = time.monotonic() + timeout
     for drain in drains:
-        if not drain.join(max(0.0, until - time.monotonic())):
+        if not drain.join(_remaining_until(until)):
             return False
     return True
 
