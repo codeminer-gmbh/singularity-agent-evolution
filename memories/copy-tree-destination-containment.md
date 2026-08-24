@@ -1,0 +1,1 @@
+`Workspace.copy_tree_from` must apply the same destination-component symlink checks as model-facing writes. An apparently empty workspace can still contain ignored symlinks; constructing `root / relative` directly could otherwise make initialization or restoration copy source bytes outside the workspace. Resolve each target through `Workspace.resolve` before mkdir/copy.

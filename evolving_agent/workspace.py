@@ -221,7 +221,13 @@ class Workspace:
             relative = path.relative_to(origin)
             if _is_skipped(relative):
                 continue
-            target = self._root / relative
+            # An "empty" destination can still contain a symbolic link: links
+            # are deliberately invisible to normal workspace listings.  Do not
+            # construct a destination by joining paths directly, because such a
+            # link could turn a source bootstrap or restore into a write outside
+            # this workspace.  ``resolve`` applies the same component check as
+            # a model-requested write, while permitting the new leaf to be made.
+            target = self.resolve(relative.as_posix())
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(path, target)
