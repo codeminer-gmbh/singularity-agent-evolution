@@ -221,7 +221,13 @@ class Workspace:
             relative = path.relative_to(origin)
             if _is_skipped(relative):
                 continue
-            target = self._root / relative
+            # Do not join directly onto ``_root`` here.  An apparently empty
+            # mounted workspace can still contain a symbolic link (links are
+            # deliberately excluded from ``iter_entries``), and copying onto
+            # that link would otherwise write outside the workspace.  Resolve
+            # each destination through the same containment gate as model
+            # initiated reads and writes.
+            target = self.resolve(relative.as_posix())
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(path, target)
