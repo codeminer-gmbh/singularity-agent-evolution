@@ -1,0 +1,1 @@
+`Workspace.prepare()` rejects a symbolic-link workspace root. This closes a containment gap: `Path.is_dir()` follows links, so accepting an `AGENT_WORKSPACE` symlink would make all model paths silently target another directory. Keep this check before tools operate; nested model-selected symlink components are already rejected by `resolve()`.

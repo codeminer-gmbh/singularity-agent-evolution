@@ -8,7 +8,9 @@ rather than a file.
 
 Walking the tree obeys the same boundary. A symbolic link is never followed and
 never listed, so a link a command dropped in the workspace cannot make this
-class read, hash or publish a byte from outside it.
+class read, hash or publish a byte from outside it. The workspace root itself
+must also be a real directory: accepting a symlink supplied as
+``AGENT_WORKSPACE`` would make every otherwise-contained path land elsewhere.
 """
 
 import hashlib
@@ -69,10 +71,15 @@ class Workspace:
         return self._root
 
     def prepare(self) -> None:
-        """Make sure the root exists and is a directory.
+        """Make sure the root exists as a real directory.
+
+        A workspace root is part of the containment boundary, rather than a
+        model-selected path within it.  It must consequently not be a symlink:
+        ``Path.is_dir`` follows symlinks and would otherwise silently approve
+        a root outside the configured workspace.
 
         Raises:
-            WorkspaceError: If the root exists as something other than a
+            WorkspaceError: If the root exists as something other than a real
                 directory, or cannot be created.
 
         """
@@ -82,6 +89,16 @@ class Workspace:
             raise WorkspaceError(
                 f"The workspace {self._root} cannot be used: {unusable}"
             ) from unusable
+        try:
+            is_link = self._root.is_symlink()
+        except OSError as unusable:
+            raise WorkspaceError(
+                f"The workspace {self._root} cannot be inspected safely: {unusable}"
+            ) from unusable
+        if is_link:
+            raise WorkspaceError(
+                f"The workspace {self._root} must not be a symbolic link."
+            )
         if not self._root.is_dir():
             raise WorkspaceError(f"The workspace {self._root} is not a directory.")
 
