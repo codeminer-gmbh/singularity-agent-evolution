@@ -1,0 +1,1 @@
+`Workspace.entries()` is deliberately capped for model context. Do not reuse it for correctness decisions: `Workspace.digest()` must walk every publishable file, or edits beyond the listing cap can be mistaken for no successor.
