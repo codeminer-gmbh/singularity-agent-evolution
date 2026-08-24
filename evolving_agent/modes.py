@@ -110,8 +110,11 @@ def run_probe(settings: AgentSettings) -> RunReport:
     workspace = Workspace(settings.workspace)
     workspace.prepare()
     deadline = Deadline(settings.time_budget_seconds)
-    model = ModelClient(settings.model)
     try:
+        # Building the SDK client may itself reject a malformed endpoint.  Keep
+        # it in the same recovery boundary as the first request so probe mode
+        # returns a report rather than escaping before it can print one.
+        model = ModelClient(settings.model)
         session = _session(model, connect(workspace.root, deadline), deadline, settings)
         outcome = session.run(
             instructions=probe_instructions(),
