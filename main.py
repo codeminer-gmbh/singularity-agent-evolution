@@ -90,6 +90,15 @@ def main(argv: Sequence[str]) -> int:
     except WorkspaceError as unusable:
         _LOG.error("The workspace could not be used: %s", unusable)
         return _FAILED
+    except Exception as unexpected:  # noqa: BLE001 - the entry point is a failure boundary
+        # A run is valuable only if it gets a chance to report its failure.  The
+        # model and MCP boundaries already translate expected failures, but a
+        # malformed third-party response or an operating-system surprise must
+        # not turn a probe into a traceback on stderr and no useful result.
+        # Do not catch BaseException: signals and interpreter shutdown still
+        # need their normal semantics.
+        _LOG.exception("The run stopped unexpectedly: %s", unexpected)
+        return _FAILED
     if report.answer:
         sys.stdout.write(f"{report.answer}\n")
         sys.stdout.flush()

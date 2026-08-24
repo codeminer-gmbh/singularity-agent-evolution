@@ -1,0 +1,1 @@
+`main.main` is the final run boundary. It now catches unexpected `Exception` instances after expected configuration/workspace failures, logs the traceback to stderr, returns exit 1, and emits no stdout. Keep this distinction: never catch `BaseException`, and preserve probe stdout for actual answers only.
