@@ -245,14 +245,48 @@ class ToolAgentSession:
         _LOG.info("Step %s: %s %s", step, call.name, _short(call.arguments))
         arguments = _arguments(call.arguments)
         if isinstance(arguments, str):
-            return f"[error] {arguments}"
+            return _error_observation(arguments)
         try:
             outcome = self._tools.call(call.name, arguments)
         except McpError as broken:
             _LOG.warning("Step %s: the tool boundary failed: %s", step, broken)
-            return f"[error] {broken}"
-        text = outcome.text[:_OBSERVATION_LIMIT] or "(no output)"
-        return f"[error] {text}" if outcome.is_error else text
+            return _error_observation(str(broken))
+        if outcome.is_error:
+            return _error_observation(outcome.text)
+        return _bounded_observation(outcome.text)
+
+
+def _error_observation(text: str) -> str:
+    """Format an error while retaining the session-wide output bound."""
+    prefix = "[error] "
+    return f"{prefix}{_bounded_observation(text, limit=_OBSERVATION_LIMIT - len(prefix))}"
+
+
+def _bounded_observation(text: str, *, limit: int = _OBSERVATION_LIMIT) -> str:
+    """Keep a tool result small without hiding that part of it was discarded.
+
+    Tools such as a command can already label their own clipped output, but the
+    session applies a second, context-safety limit to *every* result.  A plain
+    slice at this boundary used to remove that label (or any useful final line)
+    and made the model reasonably believe it had seen the complete result.
+    Reserve room for this boundary's own marker instead.
+    """
+    if limit <= 0:
+        return ""
+    if not text:
+        return "(no output)"[:limit]
+    if len(text) <= limit:
+        return text
+    marker = (
+        f"\n... [tool result truncated at {limit} characters; "
+        "request a narrower result if more detail is needed]"
+    )
+    # The marker is deliberately included in the same bound that protects the
+    # next model exchange.  The constant is much larger than this marker, but
+    # keeping the calculation defensive makes changing it safe too.
+    if len(marker) >= limit:
+        return marker[:limit]
+    return f"{text[: limit - len(marker)]}{marker}"
 
 
 def _arguments(raw: str) -> dict[str, Any] | str:

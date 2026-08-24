@@ -1,0 +1,1 @@
+`ToolAgentSession` applies an 8,000-character observation cap after tools (and the command runner) return. Preserve an explicit marker at this final boundary: upstream truncation markers can themselves be sliced away. Reserve marker space inside the cap; error observations must reserve their `[error] ` prefix too, so every result remains bounded.
