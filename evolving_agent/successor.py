@@ -13,11 +13,12 @@ import ast
 
 from evolving_agent.workspace import Workspace, WorkspaceError
 
-REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py")
+REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py", "requirements.txt")
 """What every iteration's tree carries, whatever else it holds.
 
-The external runtime requires exactly these two names, and the container it
-starts runs the entrypoint the first one names.
+The external runtime requires the image entrypoint and its build inputs.  In
+particular, this image's Dockerfile copies ``requirements.txt`` before it can
+install dependencies; a tree without it cannot pass a build at all.
 """
 
 _MAX_SCANNED_BYTES = 1_000_000

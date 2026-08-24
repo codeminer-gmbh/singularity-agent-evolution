@@ -1,0 +1,1 @@
+`successor_problems` must validate build inputs as well as Python entrypoints. The current Dockerfile unconditionally `COPY`s `requirements.txt`; without it Docker fails before startup, so it is a required non-empty root file alongside `Dockerfile` and `main.py`.
