@@ -153,12 +153,17 @@ class ToolAgentSession:
         self._deadline = deadline
         self._max_steps = max_steps
 
-    def run(self, *, instructions: str, opening: str) -> SessionOutcome:
+    def run(
+        self, *, instructions: str, opening: str, max_steps: int | None = None
+    ) -> SessionOutcome:
         """Take steps until the model answers, or a bound is reached.
 
         Args:
             instructions: The system instruction the session is held under.
             opening: The first message, describing the work.
+            max_steps: An optional smaller exchange limit for this run.  It is
+                used when a repair continues an improvement session, so the
+                run as a whole cannot spend more exchanges than it promised.
 
         Returns:
             How the session ended and what it reported.
@@ -174,7 +179,10 @@ class ToolAgentSession:
             {"role": "user", "content": opening},
         ]
         steps = 0
-        while steps < self._max_steps:
+        step_limit = self._max_steps if max_steps is None else min(
+            self._max_steps, max(0, max_steps)
+        )
+        while steps < step_limit:
             if self._deadline.expired():
                 return SessionOutcome(
                     finished=False,
@@ -221,7 +229,7 @@ class ToolAgentSession:
             finished=False,
             summary="",
             steps=steps,
-            reason=f"the step limit of {self._max_steps} was reached",
+            reason=f"the step limit of {step_limit} was reached",
             conversation=tuple(_recent(conversation)),
         )
 

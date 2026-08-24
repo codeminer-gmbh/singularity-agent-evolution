@@ -160,7 +160,9 @@ def _improve(
                 settings.max_steps,
             ),
         )
-        return _repaired(workspace, session, deadline, outcome), None
+        return _repaired(
+            workspace, session, deadline, outcome, max_steps=settings.max_steps
+        ), None
     except (ModelUnavailableError, McpError) as unavailable:
         _LOG.error("The improvement run could not proceed: %s", unavailable)
         return None, str(unavailable)
@@ -193,6 +195,8 @@ def _repaired(
     session: ToolAgentSession,
     deadline: Deadline,
     outcome: SessionOutcome,
+    *,
+    max_steps: int,
 ) -> SessionOutcome:
     """Hand a broken successor back to be fixed, while there is budget for it.
 
@@ -200,9 +204,11 @@ def _repaired(
         How the last session ended — the original one when nothing was wrong.
 
     """
+    used_steps = outcome.steps
     for round_number in range(1, _MAX_REPAIR_ROUNDS + 1):
         problems = successor_problems(workspace)
-        if not problems or deadline.expired():
+        remaining_steps = max(0, max_steps - used_steps)
+        if not problems or deadline.expired() or not remaining_steps:
             return outcome
         _LOG.warning(
             "Repair round %s: the successor has %s problem(s).",
@@ -212,7 +218,9 @@ def _repaired(
         outcome = session.run(
             instructions=improvement_instructions(),
             opening=repair_opening(problems),
+            max_steps=remaining_steps,
         )
+        used_steps += outcome.steps
     return outcome
 
 

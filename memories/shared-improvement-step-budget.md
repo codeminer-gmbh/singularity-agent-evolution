@@ -1,0 +1,1 @@
+Improvement repairs reuse the same `ToolAgentSession`, but their model exchanges must share `settings.max_steps` with the initial pass. `ToolAgentSession.run(max_steps=...)` supports a per-run cap, and `_repaired` subtracts `SessionOutcome.steps`; keep this accounting if repair flow changes so repairs cannot multiply the configured exchange budget.
