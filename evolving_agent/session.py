@@ -2,10 +2,12 @@
 
 One step is one exchange. The model is given the tools the MCP server published,
 in the provider's own function-calling format, and answers either by asking for
-tool calls or by saying something — and a reply that asks for no tool is the
-answer, because there is nothing left for the agent to do with it. So there is
-no reply format to teach, nothing to parse out of prose, and no way for the model
-to name a tool that does not exist.
+tool calls or by saying something. A reply that asks for no tool and contains
+text is the answer, because there is nothing left for the agent to do with it.
+A blank no-tool response is instead made visible to the model and prompted once
+more: it is not an answer a caller can use. So there is no reply format to
+teach, nothing to parse out of prose, and no way for the model to name a tool
+that does not exist.
 
 The conversation is a list of the API's own input items rather than of messages,
 and grows the way that API is answered: the turn the model produced goes back
@@ -43,6 +45,10 @@ _OBSERVATION_LIMIT = 8_000
 _LOGGED_ARGUMENT_CHARACTERS = 200
 
 _TOOL_RESULT = "function_call_output"
+_EMPTY_REPLY_NUDGE = (
+    "Your previous response contained neither an answer nor a tool call. "
+    "Give the complete answer now, or use a tool if more work is necessary."
+)
 
 _CONTINUES_A_TURN = frozenset({"function_call", _TOOL_RESULT})
 """The item kinds that only mean anything alongside the rest of their turn.
@@ -182,14 +188,23 @@ class ToolAgentSession:
                 conversation=_recent(conversation), tools=self._schemas
             )
             if not reply.tool_calls:
-                _LOG.info("Step %s: done after %s steps", steps, steps)
-                return SessionOutcome(
-                    finished=True,
-                    summary=reply.text,
-                    steps=steps,
-                    reason="the agent reported that the work was done",
-                    conversation=tuple(_recent(conversation)),
-                )
+                if reply.text:
+                    _LOG.info("Step %s: done after %s steps", steps, steps)
+                    return SessionOutcome(
+                        finished=True,
+                        summary=reply.text,
+                        steps=steps,
+                        reason="the agent reported that the work was done",
+                        conversation=tuple(_recent(conversation)),
+                    )
+                # An output made only of reasoning (or another non-text item)
+                # is not a usable answer.  Preserve it, including encrypted
+                # reasoning, then let the model recover rather than claiming a
+                # successful run whose stdout is blank.
+                _LOG.warning("Step %s: the model gave no answer or tool call", steps)
+                conversation.extend(dict(item) for item in reply.output)
+                conversation.append({"role": "user", "content": _EMPTY_REPLY_NUDGE})
+                continue
             # The turn goes back as the model made it — the calls it asked for
             # and the reasoning behind them — and each result follows, carrying
             # the identifier that says which call it belongs to.
