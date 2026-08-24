@@ -13,11 +13,15 @@ import ast
 
 from evolving_agent.workspace import Workspace, WorkspaceError
 
-REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py")
-"""What every iteration's tree carries, whatever else it holds.
+REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py", "requirements.txt")
+"""Files every iteration needs before its image can be built and started.
 
-The external runtime requires exactly these two names, and the container it
-starts runs the entrypoint the first one names.
+``Dockerfile`` is the container entry point and ``main.py`` is its executable.
+The Dockerfile also copies and installs ``requirements.txt`` before it copies
+the rest of the source.  Therefore a candidate that deletes that file cannot
+be built, even if its Python still parses.  Catching this here leaves the model
+an opportunity to restore it rather than publishing a tree that necessarily
+fails at the Docker build step.
 """
 
 _MAX_SCANNED_BYTES = 1_000_000
