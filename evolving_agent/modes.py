@@ -316,9 +316,15 @@ def _listing(workspace: Workspace) -> str:
     entries = workspace.entries()
     if not entries:
         return "(the workspace is empty)"
-    return "\n".join(
+    listing = "\n".join(
         f"  {entry.relative_path} ({entry.byte_size} bytes)" for entry in entries
     )
+    if workspace.entries_are_truncated():
+        return (
+            f"{listing}\n"
+            "  ... [listing is a preview; use list_files to inspect all files]"
+        )
+    return listing
 
 
 def _improvement_answer(outcome: SessionOutcome | None) -> str:

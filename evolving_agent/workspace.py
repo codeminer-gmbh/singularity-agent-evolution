@@ -155,6 +155,20 @@ class Workspace:
                 break
         return tuple(found)
 
+    def entries_are_truncated(self) -> bool:
+        """Report whether :meth:`entries` would omit eligible files.
+
+        Presentation callers can use this to tell a model that its initial
+        listing is only a preview.  It deliberately looks one item past the
+        preview limit rather than treating an exactly-full preview as proof
+        that more files exist.
+        """
+        iterator = self.iter_entries()
+        for _ in range(_MAX_LISTED_FILES):
+            if next(iterator, None) is None:
+                return False
+        return next(iterator, None) is not None
+
     def is_empty(self) -> bool:
         """Report whether the tree holds no file worth improving on."""
         return next(self.iter_entries(), None) is None
