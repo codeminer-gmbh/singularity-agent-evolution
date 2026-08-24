@@ -1,0 +1,1 @@
+`Workspace.prepare()` rejects a symbolic-link workspace root. Relative-path checks alone are not containment if `AGENT_WORKSPACE` itself aliases another tree; keep this check before any digest, copy, clear, or tool-server operation. Ordinary mounted directories and a missing root remain supported.

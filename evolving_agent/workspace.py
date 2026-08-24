@@ -8,7 +8,9 @@ rather than a file.
 
 Walking the tree obeys the same boundary. A symbolic link is never followed and
 never listed, so a link a command dropped in the workspace cannot make this
-class read, hash or publish a byte from outside it.
+class read, hash or publish a byte from outside it.  The workspace root itself
+is also required to be a real directory: otherwise every carefully checked
+relative path would still be rooted in a link to an arbitrary location.
 """
 
 import hashlib
@@ -69,10 +71,16 @@ class Workspace:
         return self._root
 
     def prepare(self) -> None:
-        """Make sure the root exists and is a directory.
+        """Make sure the root exists and is a real directory.
+
+        A directory symlink is deliberately not accepted here.  Resolving it
+        before checking paths would make all later containment checks describe
+        its target, while operations such as copying and clearing still start
+        at the configured workspace spelling.  Refusing it keeps the boundary
+        named by ``AGENT_WORKSPACE`` intact.
 
         Raises:
-            WorkspaceError: If the root exists as something other than a
+            WorkspaceError: If the root exists as something other than a real
                 directory, or cannot be created.
 
         """
@@ -82,8 +90,17 @@ class Workspace:
             raise WorkspaceError(
                 f"The workspace {self._root} cannot be used: {unusable}"
             ) from unusable
-        if not self._root.is_dir():
-            raise WorkspaceError(f"The workspace {self._root} is not a directory.")
+        try:
+            if self._root.is_symlink():
+                raise WorkspaceError(
+                    f"The workspace {self._root} must not be a symbolic link."
+                )
+            if not self._root.is_dir():
+                raise WorkspaceError(f"The workspace {self._root} is not a directory.")
+        except OSError as unusable:
+            raise WorkspaceError(
+                f"The workspace {self._root} cannot be inspected: {unusable}"
+            ) from unusable
 
     def resolve(self, relative_path: str) -> Path:
         """Return the absolute path one relative path names inside this tree.
@@ -207,15 +224,19 @@ class Workspace:
                 path.unlink()
         except OSError as undeletable:
             raise WorkspaceError(
-                f"{relative_path!r} could not be removed: {undeletable}"
+                f"{relative_path!r} could not be deleted: {undeletable}"
             ) from undeletable
 
     def copy_tree_from(self, source: Path) -> int:
-        """Copy a source tree in, leaving bytecode and metadata behind."""
+        """Copy eligible files from ``source`` into this workspace.
+
+        The source is walked without following links.  This lets an empty
+        mounted workspace be populated from the image without trusting source
+        metadata or copying its virtual environment.
+        """
         origin = source.resolve()
         if not origin.is_dir():
-            raise WorkspaceError(f"There is no source tree at {origin}.")
-        self.prepare()
+            raise WorkspaceError(f"The source {source} is not a directory.")
         copied = 0
         for path in _contained_paths(origin):
             relative = path.relative_to(origin)
