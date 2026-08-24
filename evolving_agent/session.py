@@ -50,13 +50,8 @@ _EMPTY_REPLY_NUDGE = (
     "Give the complete answer now, or use a tool if more work is necessary."
 )
 
-_CONTINUES_A_TURN = frozenset({"function_call", _TOOL_RESULT})
-"""The item kinds that only mean anything alongside the rest of their turn.
-
-A tool call and its result refer to each other by an identifier, and either one
-without the other refers to nothing — which every provider rejects. Trimming the
-history therefore cuts back to where a turn starts rather than to a count.
-"""
+_FUNCTION_CALL = "function_call"
+"""The Responses item type used for a model-requested tool invocation."""
 
 
 class Replies(Protocol):
@@ -272,18 +267,42 @@ def _arguments(raw: str) -> dict[str, Any] | str:
 
 
 def _recent(conversation: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Return the items carried into the next exchange.
+    """Return a bounded history whose tool results still have their calls.
 
-    The tail is cut back to where a turn begins. A tool call and its result name
-    each other, so a tail that opens on either half of a pair opens on something
-    that refers to an item no longer there — which every provider rejects — and
-    the halves are dropped until what is left starts with a turn of its own.
+    A count-based slice can start in the results of an older model turn.  Those
+    result items are invalid without the function-call item before the slice,
+    so discard only that orphaned prefix.  A slice may validly start *with* a
+    function call: its output is still in the slice and retaining it preserves
+    one more complete tool observation.  The previous implementation discarded
+    every leading call as well, losing valid call/output pairs whenever the
+    history boundary happened to land on a call.
     """
     if len(conversation) <= _HISTORY_LIMIT + 2:
         return [dict(item) for item in conversation]
     tail = list(conversation[-_HISTORY_LIMIT:])
-    while tail and tail[0].get("type") in _CONTINUES_A_TURN:
-        tail.pop(0)
+
+    # Calls normally precede all their outputs.  At the beginning of a suffix,
+    # therefore, an output is usable exactly when its call has already appeared
+    # in that suffix.  Drop orphan outputs one at a time until the suffix has a
+    # valid starting point; do not drop a leading function call, which may be a
+    # complete pair with a later output.
+    calls_seen: set[str] = set()
+    start = 0
+    for index, item in enumerate(tail):
+        kind = item.get("type")
+        if kind == _FUNCTION_CALL:
+            call_id = item.get("call_id")
+            if isinstance(call_id, str):
+                calls_seen.add(call_id)
+            continue
+        if kind == _TOOL_RESULT:
+            call_id = item.get("call_id")
+            if not isinstance(call_id, str) or call_id not in calls_seen:
+                start = index + 1
+                calls_seen.clear()
+                # A later item cannot make this already encountered result
+                # valid, so restart the scan at the item after it.
+    tail = tail[start:]
     return [dict(item) for item in (*conversation[:2], *tail)]
 
 
