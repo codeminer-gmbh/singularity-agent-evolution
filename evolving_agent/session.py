@@ -23,6 +23,7 @@ in improvement mode that work is in the workspace and is kept.
 
 import json
 import logging
+import math
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -67,6 +68,7 @@ class Replies(Protocol):
         *,
         conversation: Sequence[Mapping[str, Any]],
         tools: Sequence[Any] = (),
+        timeout_seconds: float | None = None,
     ) -> ModelReply:
         """Return the answer to one exchange."""
         ...
@@ -192,8 +194,13 @@ class ToolAgentSession:
                     conversation=tuple(_recent(conversation)),
                 )
             steps += 1
+            # Bound even a request begun just before expiry.  The outer mode
+            # deliberately retains its separate post-session margin for a
+            # final answer or successor repair.
             reply = self._model.reply(
-                conversation=_recent(conversation), tools=self._schemas
+                conversation=_recent(conversation),
+                tools=self._schemas,
+                timeout_seconds=max(1, math.ceil(self._deadline.remaining())),
             )
             if not reply.tool_calls:
                 if reply.text:

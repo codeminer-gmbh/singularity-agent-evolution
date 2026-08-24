@@ -190,6 +190,7 @@ class ModelClient:
         *,
         conversation: Sequence[Mapping[str, Any]],
         tools: Sequence[FunctionToolParam] = (),
+        timeout_seconds: float | None = None,
     ) -> ModelReply:
         """Ask the model once and return what it answered with.
 
@@ -206,6 +207,9 @@ class ModelClient:
                 messages, the tool calls the model made and the results they
                 produced.
             tools: The function definitions the model may call, if any.
+            timeout_seconds: Optional cap for this exchange. A session supplies
+                its remaining run time so a late request cannot use the normal
+                full model timeout.
 
         Returns:
             The text the model produced, the tool calls it asked for, and the
@@ -218,6 +222,13 @@ class ModelClient:
                 result rather than something to work around.
 
         """
+        # A session's remaining budget may be much larger than this client's
+        # normal per-attempt timeout; it may only tighten that limit.
+        request_timeout = (
+            min(float(timeout_seconds), float(self._access.timeout_seconds))
+            if timeout_seconds is not None
+            else None
+        )
         try:
             answered = self._client.responses.create(
                 model=self._access.model_name,
@@ -225,6 +236,7 @@ class ModelClient:
                 tools=list(tools) or omit,
                 store=False,
                 include=[_CARRIED_REASONING],
+                **({"timeout": request_timeout} if request_timeout is not None else {}),
             )
         except OpenAIError as unreachable:
             raise ModelUnavailableError(self._failure(unreachable)) from unreachable
