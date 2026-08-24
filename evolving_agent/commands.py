@@ -15,16 +15,21 @@ answer with it, and the agent is the only thing in a position to see that coming
 import os
 import signal
 import subprocess  # noqa: S404 - running commands is this module's purpose
+import threading
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, TextIO
 
 _DEFAULT_TIMEOUT_SECONDS = 60
 _MAX_TIMEOUT_SECONDS = 180
 _MAX_OUTPUT_CHARACTERS = 8_000
 _SHUTDOWN_SECONDS = 5
 """How long a stopped command is given to let go of its output pipes."""
+
+_READ_CHUNK_CHARACTERS = 8_192
+"""A pipe read is deliberately small: command output is not trusted input."""
 
 _LEAST_USEFUL_SECONDS = 1
 """The shortest bound worth starting a command under.
@@ -81,7 +86,7 @@ class CommandRunner:
             max_timeout_seconds: The bound no caller may exceed, whatever time
                 the run still has.
             output_limit: How many characters of each stream are kept.
-            budget: What is left of the run this runner serves, when it serves
+            budget: What is left of the run this runner serves, when they serve
                 one. No command outlasts it. A runner without one — the stdio
                 server attached to by somebody else — is bounded by the maximum
                 alone, because the run it belongs to is not this program's.
@@ -97,6 +102,11 @@ class CommandRunner:
         self, command: Sequence[str], *, timeout_seconds: int | None = None
     ) -> CommandResult:
         """Run one command to completion or to its bound.
+
+        Output is drained while the child runs, but only the configured prefix
+        is retained.  ``Popen.communicate`` is intentionally not used: it
+        buffers an unlimited stream before this class can truncate it, allowing
+        a noisy test or build command to exhaust the agent's memory.
 
         Args:
             command: The program and its arguments. It is passed to the
@@ -119,77 +129,48 @@ class CommandRunner:
         argv = _require_argv(command)
         limit = self._bounded_timeout(timeout_seconds)
         if limit is None:
-            return CommandResult(
-                command=argv,
-                exit_code=None,
-                stdout="",
-                stderr=_NO_TIME_LEFT,
-                timed_out=False,
-            )
+            return CommandResult(argv, None, "", _NO_TIME_LEFT, False)
         try:
-            # No shell and a fixed argument vector: running commands is this
-            # tool's purpose, and the container is what bounds what they can
-            # reach. The command gets no standard input — this process's own may
-            # be the tool protocol — and a session of its own, so that stopping
-            # it stops everything it started.
             started = subprocess.Popen(  # noqa: S603
-                argv,
-                cwd=self._cwd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                start_new_session=True,
+                argv, cwd=self._cwd, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                encoding="utf-8", errors="replace", start_new_session=True,
             )
         except OSError as unrunnable:
             return CommandResult(
-                command=argv,
-                exit_code=None,
-                stdout="",
-                stderr=self._bounded(f"The command could not be run: {unrunnable}"),
-                timed_out=False,
+                argv, None, "", self._bounded(f"The command could not be run: {unrunnable}"), False
             )
-        # However this ends, the pipes are closed and the child is reaped: a run
-        # makes many commands, and one leaked handle per hung command would run
-        # the agent itself out of them.
-        with started:
-            try:
-                stdout, stderr = started.communicate(timeout=limit)
-            except subprocess.TimeoutExpired:
-                stdout, stderr = _stopped(started)
-                return CommandResult(
-                    command=argv,
-                    exit_code=None,
-                    stdout=self._bounded(stdout),
-                    stderr=self._bounded(_overran_text(limit, stderr)),
-                    timed_out=True,
-                )
-            return CommandResult(
-                command=argv,
-                exit_code=started.returncode,
-                stdout=self._bounded(stdout),
-                stderr=self._bounded(stderr),
-                timed_out=False,
-            )
+        assert started.stdout is not None and started.stderr is not None
+        stdout = _StreamDrain(started.stdout, self._output_limit)
+        stderr = _StreamDrain(started.stderr, self._output_limit)
+        stdout.start()
+        stderr.start()
+        timed_out = False
+        try:
+            started.wait(timeout=limit)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _stop_process_group(started)
+            started.wait()
+        # A normally exited parent can leave a background child holding a pipe.
+        # It is no different to a timeout from the agent's point of view: do
+        # not wait forever for output that can never be useful.
+        if not _join_drains((stdout, stderr), _SHUTDOWN_SECONDS):
+            timed_out = True
+            _stop_process_group(started)
+            _join_drains((stdout, stderr), _SHUTDOWN_SECONDS)
+        captured_stdout = stdout.text()
+        captured_stderr = stderr.text()
+        if timed_out:
+            captured_stderr = _overran_text(limit, captured_stderr)
+        return CommandResult(
+            argv, None if timed_out else started.returncode,
+            captured_stdout, self._bounded(captured_stderr), timed_out,
+        )
 
     def _bounded_timeout(self, timeout_seconds: int | None) -> int | None:
-        """Return the bound one command runs under.
-
-        Three things bound it and the smallest wins: what the caller asked for,
-        the maximum this runner was built with, and what is left of the run.
-
-        Returns:
-            The bound, or ``None`` when what is left is too little to start
-            anything under.
-
-        """
-        wanted = (
-            self._default_timeout_seconds
-            if timeout_seconds is None
-            else timeout_seconds
-        )
+        """Return the bound one command runs under."""
+        wanted = self._default_timeout_seconds if timeout_seconds is None else timeout_seconds
         allowed = min(wanted, self._max_timeout_seconds)
         if self._budget is not None:
             allowed = min(allowed, int(self._budget.remaining()))
@@ -197,27 +178,63 @@ class CommandRunner:
 
     def _bounded(self, stream: str) -> str:
         """Return one captured stream, cut to the length a model is given."""
-        if len(stream) <= self._output_limit:
-            return stream
-        return (
-            f"{stream[: self._output_limit]}\n"
-            f"... [truncated at {self._output_limit} characters]"
-        )
+        return _bounded_text(stream, self._output_limit)
+
+
+class _StreamDrain:
+    """Drain one subprocess pipe without retaining its unbounded contents."""
+
+    def __init__(self, stream: TextIO, limit: int) -> None:
+        self._stream = stream
+        self._limit = limit
+        self._parts: list[str] = []
+        self._length = 0
+        self._truncated = False
+        self._thread = threading.Thread(target=self._read, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def join(self, timeout: float) -> bool:
+        self._thread.join(timeout)
+        return not self._thread.is_alive()
+
+    def text(self) -> str:
+        text = "".join(self._parts)
+        if not self._truncated:
+            return text
+        return f"{text}\n... [truncated at {self._limit} characters]"
+
+    def _read(self) -> None:
+        while chunk := self._stream.read(_READ_CHUNK_CHARACTERS):
+            remaining = self._limit - self._length
+            if remaining > 0:
+                kept = chunk[:remaining]
+                self._parts.append(kept)
+                self._length += len(kept)
+            if len(chunk) > remaining:
+                self._truncated = True
+
+
+def _join_drains(drains: Sequence[_StreamDrain], timeout: float) -> bool:
+    """Join pipe readers, sharing one small shutdown allowance between them."""
+    until = time.monotonic() + timeout
+    for drain in drains:
+        if not drain.join(max(0.0, until - time.monotonic())):
+            return False
+    return True
+
+
+def _bounded_text(stream: str, limit: int) -> str:
+    if len(stream) <= limit:
+        return stream
+    return f"{stream[:limit]}\n... [truncated at {limit} characters]"
 
 
 def _require_argv(command: Sequence[str]) -> tuple[str, ...]:
-    """Return the argument vector one command is to be run as.
-
-    Raises:
-        TypeError: If the command is a string, or holds anything but strings.
-        ValueError: If the vector is empty.
-
-    """
+    """Return the argument vector one command is to be run as."""
     if isinstance(command, str):
-        raise TypeError(
-            "A command is a list of arguments, not a string: there is no "
-            'shell to split one. Use ["python", "-m", "pytest"].'
-        )
+        raise TypeError("A command is a list of arguments, not a string: there is no shell to split one. Use [\"python\", \"-m\", \"pytest\"].")
     argv = tuple(command)
     if not argv:
         raise ValueError("A command needs at least the program to run.")
@@ -227,35 +244,23 @@ def _require_argv(command: Sequence[str]) -> tuple[str, ...]:
     return argv
 
 
-def _stopped(started: "subprocess.Popen[str]") -> tuple[str, str]:
-    """Stop one overrunning command and return what it had printed.
-
-    What is stopped is the whole process group rather than the one process this
-    agent can see. A command that left a child running would otherwise keep the
-    output pipes open, and reading them to the end — which is how the output is
-    collected — would wait on a process nobody is bounding.
-    """
+def _stop_process_group(started: "subprocess.Popen[str]") -> None:
+    """Kill a command and every child in its dedicated process group."""
     try:
-        os.killpg(os.getpgid(started.pid), signal.SIGKILL)
+        # ``start_new_session`` makes the leader PID the process-group ID.
+        # Keep using that ID if the leader already exited but a background child
+        # still owns a pipe; asking ``getpgid`` for a reaped leader would fail.
+        os.killpg(started.pid, signal.SIGKILL)
     except (OSError, ValueError):
-        started.kill()
-    try:
-        return started.communicate(timeout=_SHUTDOWN_SECONDS)
-    except subprocess.TimeoutExpired:
-        return "", ""
+        try:
+            started.kill()
+        except OSError:
+            # The leader was already reaped and no group remains.
+            pass
 
 
 def _overran_text(limit: int, stderr: str) -> str:
-    """Return what is reported about a command that ran past its bound.
-
-    Whatever it managed to print comes with the explanation: a command that
-    hangs is usually diagnosable from the last thing it said.
-    """
-    explanation = (
-        f"The command did not finish within {limit} seconds and was stopped, "
-        f"along with anything it had started."
-    )
+    """Return what is reported about a command that ran past its bound."""
+    explanation = f"The command did not finish within {limit} seconds and was stopped, along with anything it had started."
     printed = stderr.strip()
-    if not printed:
-        return explanation
-    return f"{explanation}\nWhat it had printed before it was stopped:\n{printed}"
+    return explanation if not printed else f"{explanation}\nWhat it had printed before it was stopped:\n{printed}"
