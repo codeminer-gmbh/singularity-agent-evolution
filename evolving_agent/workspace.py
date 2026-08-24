@@ -109,6 +109,13 @@ class Workspace:
                 f"{wanted!r} must be a relative path that stays inside the workspace."
             )
         root = self._root.resolve()
+        # ``Path.resolve`` alone is not enough here: it keeps an in-tree
+        # symlink contained, but would still make read and write operations
+        # follow it.  Links are deliberately not part of the workspace's
+        # file surface (nor are they listed), so refuse every existing link in
+        # the requested path before canonicalising it.  Checking components
+        # rather than only the final path also prevents ``link/file.txt``.
+        _refuse_symlink_components(root, PurePosixPath(wanted))
         resolved = (root / wanted).resolve()
         if resolved != root and root not in resolved.parents:
             raise WorkspaceError(
@@ -356,6 +363,33 @@ def _is_skipped(relative: Path) -> bool:
         any(part in _SKIPPED_DIRECTORY_NAMES for part in relative.parts)
         or relative.suffix in _BYTECODE_SUFFIXES
     )
+
+
+def _refuse_symlink_components(root: Path, relative: PurePosixPath) -> None:
+    """Reject a path whose existing components include a symbolic link.
+
+    ``resolve`` is intentionally performed only after this lexical check.  A
+    link to another in-tree path is safe from an escape perspective, but it is
+    still not a workspace file and must not become an invisible alias that a
+    model can read or overwrite.
+    """
+    current = root
+    for part in relative.parts:
+        current /= part
+        try:
+            status = current.lstat()
+        except FileNotFoundError:
+            # Descendants cannot exist when this component does not.  This is
+            # the ordinary case for a new file written by ``write_text``.
+            return
+        except OSError as inaccessible:
+            raise WorkspaceError(
+                f"{relative.as_posix()!r} could not be inspected: {inaccessible}"
+            ) from inaccessible
+        if stat.S_ISLNK(status.st_mode):
+            raise WorkspaceError(
+                f"{relative.as_posix()!r} contains a symbolic link and will not be used."
+            )
 
 
 def _contained_paths(root: Path) -> Iterator[Path]:
