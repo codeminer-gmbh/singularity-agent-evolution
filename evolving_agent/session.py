@@ -236,12 +236,24 @@ class ToolAgentSession:
     def _observe(self, step: int, call: ToolCall) -> str:
         """Take one step and return what the model is told about it.
 
+        One model response may contain several calls.  They are executed in
+        order, so the deadline is checked here as well as before asking for a
+        response: otherwise a slow first call could let later writes or
+        commands begin after the run has no time left to observe or repair
+        them.  A skipped call is still returned as a normal tool result, which
+        preserves the response/call-ID pairing in case this history is used.
+
         Every way a step can go wrong is a sentence the model reads and can act
         on, including the tool boundary breaking under an argument the server
         did not expect. A run that raised there would take with it the report it
         owes the orchestrator — and, in improvement mode, the restore that keeps
         a half-written tree out of the next cycle.
         """
+        if self._deadline.expired():
+            _LOG.info(
+                "Step %s: skipped %s because the time budget ran out", step, call.name
+            )
+            return "[error] the run's time budget ran out before this tool call started"
         _LOG.info("Step %s: %s %s", step, call.name, _short(call.arguments))
         arguments = _arguments(call.arguments)
         if isinstance(arguments, str):
