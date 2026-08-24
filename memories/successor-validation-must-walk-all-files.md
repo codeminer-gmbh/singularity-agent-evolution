@@ -1,0 +1,1 @@
+`Workspace.entries()` is a 500-file, model-facing preview. Never use it to decide whether an improvement is publishable: `successor_problems()` now uses `Workspace.iter_entries()` to inspect every eligible file, so a broken Python module after the listing limit is caught. Keep presentation limits and correctness traversal separate.

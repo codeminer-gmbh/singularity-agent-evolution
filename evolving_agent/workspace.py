@@ -26,7 +26,7 @@ _MAX_READ_BYTES = 64_000
 """How much of one file a read returns, so a large file cannot fill the context."""
 
 _MAX_LISTED_FILES = 500
-"""How many paths one listing returns, so a large tree cannot fill the context."""
+"""How many paths one model-facing listing returns, so a large tree cannot fill the context."""
 
 _SKIPPED_DIRECTORY_NAMES = frozenset({"__pycache__", ".git"})
 """Directories that are never copied into a workspace and never listed.
@@ -109,12 +109,6 @@ class Workspace:
                 f"{wanted!r} must be a relative path that stays inside the workspace."
             )
         root = self._root.resolve()
-        # ``Path.resolve`` alone is not enough here: it keeps an in-tree
-        # symlink contained, but would still make read and write operations
-        # follow it.  Links are deliberately not part of the workspace's
-        # file surface (nor are they listed), so refuse every existing link in
-        # the requested path before canonicalising it.  Checking components
-        # rather than only the final path also prevents ``link/file.txt``.
         _refuse_symlink_components(root, PurePosixPath(wanted))
         resolved = (root / wanted).resolve()
         if resolved != root and root not in resolved.parents:
@@ -123,53 +117,50 @@ class Workspace:
             )
         return resolved
 
-    def entries(self) -> tuple[FileEntry, ...]:
-        """Return every file in the tree, sorted, bytecode and metadata aside.
+    def iter_entries(self) -> Iterator[FileEntry]:
+        """Yield every eligible regular file in stable order, without a limit.
 
-        Returns:
-            One entry per regular file the workspace actually holds, up to the
-            listing limit. Symbolic links are not among them: they are not
-            source, and one pointing out of the tree would otherwise be read as
-            though it were.
-
+        This is deliberately separate from :meth:`entries`: the latter is a
+        model-facing preview and must be finite, while correctness operations
+        such as successor validation must inspect the complete source tree.
+        Links, bytecode, and metadata use the same exclusion rules in both
+        views.
         """
         root = self._root.resolve()
         if not root.is_dir():
-            return ()
-        found: list[FileEntry] = []
+            return
         for path in _contained_paths(root):
             relative = path.relative_to(root)
             if _is_skipped(relative):
                 continue
-            found.append(
-                FileEntry(
-                    relative_path=relative.as_posix(),
-                    byte_size=path.stat().st_size,
-                )
-            )
+            try:
+                byte_size = path.stat().st_size
+            except OSError as unreadable:
+                raise WorkspaceError(
+                    f"{relative.as_posix()!r} could not be inspected: {unreadable}"
+                ) from unreadable
+            yield FileEntry(relative.as_posix(), byte_size)
+
+    def entries(self) -> tuple[FileEntry, ...]:
+        """Return a bounded, sorted preview of regular files in the tree.
+
+        The limit protects the model context. Code that makes a correctness
+        decision must use :meth:`iter_entries` instead, so a file after this
+        preview cannot evade validation or change detection.
+        """
+        found: list[FileEntry] = []
+        for entry in self.iter_entries():
+            found.append(entry)
             if len(found) == _MAX_LISTED_FILES:
                 break
         return tuple(found)
 
     def is_empty(self) -> bool:
         """Report whether the tree holds no file worth improving on."""
-        return not self.entries()
+        return next(self.iter_entries(), None) is None
 
     def read_text(self, relative_path: str, *, max_bytes: int = _MAX_READ_BYTES) -> str:
-        """Return one file's text, truncated to a readable size.
-
-        Args:
-            relative_path: The file to read, relative to the root.
-            max_bytes: How much of it to return.
-
-        Returns:
-            The file's text, with a marker appended when it was truncated.
-
-        Raises:
-            WorkspaceError: If the path leaves the tree, names no file, or
-                cannot be read.
-
-        """
+        """Return one file's text, truncated to a readable size."""
         path = self.resolve(relative_path)
         if not path.is_file():
             raise WorkspaceError(f"{relative_path!r} is not a file in the workspace.")
@@ -185,31 +176,13 @@ class Workspace:
         return text
 
     def write_text(self, relative_path: str, content: str) -> int:
-        """Write one file, creating the directories it needs.
-
-        Args:
-            relative_path: The file to write, relative to the root.
-            content: The whole new content of that file.
-
-        Returns:
-            How many bytes were written.
-
-        Raises:
-            WorkspaceError: If the path leaves the tree, the content is not
-                text that can be stored, or the file cannot be written.
-
-        """
+        """Write one file, creating the directories it needs."""
         path = self.resolve(relative_path)
-        # Encoded before anything is opened: a model can ask for text no
-        # encoder will take, and writing it directly would truncate the file
-        # first and fail second, leaving a successor holding an empty file
-        # nobody asked for.
         try:
             encoded = content.encode("utf-8")
         except UnicodeEncodeError as unencodable:
             raise WorkspaceError(
-                f"{relative_path!r} could not be written: {unencodable}. Send "
-                f"content that is text."
+                f"{relative_path!r} could not be written: {unencodable}. Send content that is text."
             ) from unencodable
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -221,16 +194,7 @@ class Workspace:
         return written
 
     def delete(self, relative_path: str) -> None:
-        """Remove one file or one directory tree from the workspace.
-
-        Args:
-            relative_path: What to remove, relative to the root.
-
-        Raises:
-            WorkspaceError: If the path leaves the tree, names nothing, or
-                names the root itself.
-
-        """
+        """Remove one file or one directory tree from the workspace."""
         path = self.resolve(relative_path)
         if path == self._root.resolve():
             raise WorkspaceError("The workspace itself cannot be deleted.")
@@ -247,19 +211,7 @@ class Workspace:
             ) from undeletable
 
     def copy_tree_from(self, source: Path) -> int:
-        """Copy a source tree in, leaving bytecode and metadata behind.
-
-        Args:
-            source: Directory to copy from.
-
-        Returns:
-            How many files were copied.
-
-        Raises:
-            WorkspaceError: If the source is not a directory, or a file cannot
-                be copied.
-
-        """
+        """Copy a source tree in, leaving bytecode and metadata behind."""
         origin = source.resolve()
         if not origin.is_dir():
             raise WorkspaceError(f"There is no source tree at {origin}.")
@@ -275,19 +227,13 @@ class Workspace:
                 shutil.copy2(path, target)
             except OSError as uncopyable:
                 raise WorkspaceError(
-                    f"{relative.as_posix()!r} could not be copied into the "
-                    f"workspace: {uncopyable}"
+                    f"{relative.as_posix()!r} could not be copied into the workspace: {uncopyable}"
                 ) from uncopyable
             copied += 1
         return copied
 
     def clear(self) -> None:
-        """Remove everything in the tree, leaving the root in place.
-
-        Raises:
-            WorkspaceError: If something in the tree cannot be removed.
-
-        """
+        """Remove everything in the tree, leaving the root in place."""
         root = self._root.resolve()
         if not root.is_dir():
             return
@@ -303,23 +249,7 @@ class Workspace:
                 ) from undeletable
 
     def digest(self) -> str:
-        """Return one value that changes whenever the tree's content changes.
-
-        This intentionally does *not* use :meth:`entries`.  A listing has a
-        finite size so it can safely be shown to a model, whereas a digest is
-        the correctness check deciding whether an improvement actually left a
-        successor.  In particular, a change after the first 500 files must not
-        be mistaken for an unchanged source tree.
-
-        Returns:
-            A hexadecimal digest over every eligible path and every byte in the
-            tree, so a run that changed nothing can be told from one that did.
-
-        Raises:
-            WorkspaceError: If a file that belongs in the digest cannot be
-                read.
-
-        """
+        """Return one value that changes whenever eligible content changes."""
         running = hashlib.sha256()
         root = self._root.resolve()
         for path in _contained_paths(root):
@@ -330,12 +260,8 @@ class Workspace:
                 content = path.read_bytes()
             except OSError as unreadable:
                 raise WorkspaceError(
-                    f"{relative.as_posix()!r} could not be read for the workspace "
-                    f"digest: {unreadable}"
+                    f"{relative.as_posix()!r} could not be read for the workspace digest: {unreadable}"
                 ) from unreadable
-            # Length prefixes make the digest an unambiguous encoding of the
-            # sequence: without them, different path/content boundaries could
-            # produce the same input bytes to SHA-256.
             encoded_path = relative.as_posix().encode("utf-8")
             running.update(len(encoded_path).to_bytes(8, "big"))
             running.update(encoded_path)
@@ -345,19 +271,7 @@ class Workspace:
 
 
 def _replace_text_atomically(path: Path, encoded: bytes) -> int:
-    """Replace ``path`` only after all of its new bytes are safely staged.
-
-    A model edits source by sending whole files.  Directly opening the
-    destination for writing truncates the previous version before a full disk,
-    interrupted write, or other operating-system failure can be reported.  A
-    sibling temporary file and :func:`os.replace` make that failure leave the
-    last usable version in place instead.  The sibling also guarantees the
-    replacement stays on one filesystem, where ``replace`` is atomic.
-
-    Existing mode bits are retained: a workspace can contain an executable
-    entrypoint as well as Python source, and editing its contents must not make
-    it non-executable.
-    """
+    """Replace ``path`` only after all of its new bytes are safely staged."""
     descriptor: int | None = None
     temporary = ""
     try:
@@ -365,12 +279,12 @@ def _replace_text_atomically(path: Path, encoded: bytes) -> int:
         if path.exists():
             os.fchmod(descriptor, stat.S_IMODE(path.stat().st_mode))
         with os.fdopen(descriptor, "wb") as staged:
-            descriptor = None  # The file object now owns and closes it.
+            descriptor = None
             staged.write(encoded)
             staged.flush()
             os.fsync(staged.fileno())
         os.replace(temporary, path)
-        temporary = ""  # The replacement now owns this name.
+        temporary = ""
         return len(encoded)
     finally:
         if descriptor is not None:
@@ -382,9 +296,8 @@ def _replace_text_atomically(path: Path, encoded: bytes) -> int:
                 pass
 
 
-
 def _is_skipped(relative: Path) -> bool:
-    """Report whether one path is metadata rather than source."""
+    """Return whether a path is metadata or bytecode rather than source."""
     return (
         any(part in _SKIPPED_DIRECTORY_NAMES for part in relative.parts)
         or relative.suffix in _BYTECODE_SUFFIXES
@@ -392,46 +305,23 @@ def _is_skipped(relative: Path) -> bool:
 
 
 def _refuse_symlink_components(root: Path, relative: PurePosixPath) -> None:
-    """Reject a path whose existing components include a symbolic link.
-
-    ``resolve`` is intentionally performed only after this lexical check.  A
-    link to another in-tree path is safe from an escape perspective, but it is
-    still not a workspace file and must not become an invisible alias that a
-    model can read or overwrite.
-    """
+    """Reject a requested path containing an existing symbolic link."""
     current = root
     for part in relative.parts:
         current /= part
         try:
-            status = current.lstat()
-        except FileNotFoundError:
-            # Descendants cannot exist when this component does not.  This is
-            # the ordinary case for a new file written by ``write_text``.
-            return
-        except OSError as inaccessible:
+            if current.is_symlink():
+                raise WorkspaceError(
+                    f"{relative.as_posix()!r} contains a symbolic link and will not be used."
+                )
+        except OSError as unusable:
             raise WorkspaceError(
-                f"{relative.as_posix()!r} could not be inspected: {inaccessible}"
-            ) from inaccessible
-        if stat.S_ISLNK(status.st_mode):
-            raise WorkspaceError(
-                f"{relative.as_posix()!r} contains a symbolic link and will not be used."
-            )
+                f"{relative.as_posix()!r} could not be resolved safely: {unusable}"
+            ) from unusable
 
 
 def _contained_paths(root: Path) -> Iterator[Path]:
-    """Yield every file under one root, in order, following no symbolic link.
-
-    A link is neither yielded nor descended into. That is what keeps every walk
-    inside the tree it was given: a link to ``/etc`` would otherwise put the
-    host's files in a listing and in a digest.
-
-    Args:
-        root: Directory to walk.
-
-    Yields:
-        Each contained file, parents before their children.
-
-    """
+    """Yield every file under one root, in order, following no symbolic link."""
     try:
         children = sorted(root.iterdir())
     except OSError:

@@ -14,11 +14,7 @@ import ast
 from evolving_agent.workspace import Workspace, WorkspaceError
 
 REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py")
-"""What every iteration's tree carries, whatever else it holds.
-
-The external runtime requires exactly these two names, and the container it
-starts runs the entrypoint the first one names.
-"""
+"""What every iteration's tree carries, whatever else it holds."""
 
 _MAX_SCANNED_BYTES = 1_000_000
 _PYTHON_SUFFIX = ".py"
@@ -27,20 +23,14 @@ _PYTHON_SUFFIX = ".py"
 def successor_problems(workspace: Workspace) -> tuple[str, ...]:
     """Return everything that stops this tree being a usable next iteration.
 
-    Nothing here raises. A tree the workspace itself refuses to read is a
-    problem to report like any other: an improvement run that ended in an
-    exception would skip both the repair it could still have made and the
-    restore that keeps the cycle honest.
-
-    Args:
-        workspace: The tree an improvement run left behind.
-
-    Returns:
-        One sentence per problem, in a stable order; empty when the tree can be
-        published, built and started.
-
+    The workspace's model-facing listing is intentionally capped, but this is
+    a correctness check. It walks all eligible files so a broken module after
+    the first 500 files cannot be published undetected.
     """
-    entries = workspace.entries()
+    try:
+        entries = tuple(workspace.iter_entries())
+    except WorkspaceError as unusable:
+        return (f"the workspace could not be inspected: {unusable}",)
     if not entries:
         return ("the workspace is empty; a successor needs a complete source tree",)
     present = {entry.relative_path: entry.byte_size for entry in entries}
@@ -54,26 +44,30 @@ def successor_problems(workspace: Workspace) -> tuple[str, ...]:
         for required in REQUIRED_FILES
         if present.get(required) == 0
     )
-    problems.extend(_unparsable(workspace, path) for path in present)
+    problems.extend(_unparsable(workspace, path) for path in sorted(present))
     return tuple(problem for problem in problems if problem)
 
 
 def _unparsable(workspace: Workspace, relative_path: str) -> str:
     """Return why one Python file cannot be used, or nothing when it can.
 
-    Only as much of a file as is scanned is read, so one enormous file cannot
-    take the run's memory with it — and one that fills the scan is left alone
-    rather than judged on the part that was read.
+    Validation refuses a Python source file too large to parse within its
+    explicit safety limit rather than silently accepting unvalidated bytes.
+    That is conservative, but is preferable to publishing a tree that may fail
+    its first import merely because its invalid tail was outside a preview.
     """
     if not relative_path.endswith(_PYTHON_SUFFIX):
         return ""
     try:
         with workspace.resolve(relative_path).open("rb") as handle:
-            source = handle.read(_MAX_SCANNED_BYTES)
+            source = handle.read(_MAX_SCANNED_BYTES + 1)
     except (OSError, WorkspaceError) as unreadable:
         return f"{relative_path} could not be read: {unreadable}"
-    if len(source) >= _MAX_SCANNED_BYTES:
-        return ""
+    if len(source) > _MAX_SCANNED_BYTES:
+        return (
+            f"{relative_path} is larger than {_MAX_SCANNED_BYTES} bytes and "
+            "cannot be safely syntax-validated"
+        )
     try:
         ast.parse(source, filename=relative_path)
     except (SyntaxError, ValueError) as broken:
