@@ -1,0 +1,1 @@
+Model function-call arguments also bypass the MCP JSON parser: Python `json.loads` accepts `NaN`/`Infinity`, and valid-looking `1e999` decodes to infinite float. Reject decoder constants and recursively reject non-finite floats before passing parsed argument objects to in-process tools; report this as a recoverable tool-result error so the model can retry.

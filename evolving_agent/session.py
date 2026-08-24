@@ -23,6 +23,7 @@ in improvement mode that work is in the workspace and is kept.
 
 import json
 import logging
+import math
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -263,12 +264,35 @@ def _arguments(raw: str) -> dict[str, Any] | str:
     rather than having the run end.
     """
     try:
-        parsed = json.loads(raw or "{}")
+        # The JSON decoder otherwise accepts the non-standard NaN and Infinity
+        # constants.  It also turns an exponent such as ``1e999`` into an
+        # infinite Python float.  Passing either form into an in-process tool
+        # bypasses the MCP transport's normal JSON validation, so treat it as a
+        # corrigible model argument error instead of reaching command/file code.
+        parsed = json.loads(raw or "{}", parse_constant=_reject_nonstandard_number)
+        _require_finite_numbers(parsed)
     except ValueError as malformed:
         return f"the arguments are not valid JSON ({malformed}); send them again"
     if not isinstance(parsed, dict):
         return "the arguments must be a JSON object; send them again"
     return parsed
+
+
+def _reject_nonstandard_number(value: str) -> None:
+    """Reject JSON decoder extensions such as ``NaN`` and ``Infinity``."""
+    raise ValueError(f"{value} is not a JSON number")
+
+
+def _require_finite_numbers(value: Any) -> None:
+    """Raise when a decoded JSON value contains an unrepresentable float."""
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("numbers must be finite")
+    if isinstance(value, dict):
+        for member in value.values():
+            _require_finite_numbers(member)
+    elif isinstance(value, list):
+        for member in value:
+            _require_finite_numbers(member)
 
 
 def _recent(conversation: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
