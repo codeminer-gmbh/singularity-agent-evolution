@@ -42,6 +42,11 @@ part a model needs least.
 """
 
 _OBSERVATION_LIMIT = 8_000
+"""Maximum characters one tool result contributes to a later model request."""
+
+_OBSERVATION_TRUNCATION = "\n... [truncated; {omitted} characters omitted]"
+"""A truthful suffix used when a tool result does not fit in the context."""
+
 _LOGGED_ARGUMENT_CHARACTERS = 200
 
 _TOOL_RESULT = "function_call_output"
@@ -251,8 +256,37 @@ class ToolAgentSession:
         except McpError as broken:
             _LOG.warning("Step %s: the tool boundary failed: %s", step, broken)
             return f"[error] {broken}"
-        text = outcome.text[:_OBSERVATION_LIMIT] or "(no output)"
-        return f"[error] {text}" if outcome.is_error else text
+        prefix = "[error] " if outcome.is_error else ""
+        return f"{prefix}{_observation_text(outcome.text, _OBSERVATION_LIMIT - len(prefix))}"
+
+
+def _observation_text(text: str, limit: int = _OBSERVATION_LIMIT) -> str:
+    """Return a bounded tool observation without pretending it ended naturally.
+
+    Tool implementations can already bound their own output, but command output
+    and third-party MCP implementations need not.  A plain prefix makes an
+    incomplete test log or file look complete, which encourages a model to act
+    on missing evidence.  Reserve room for an explicit suffix instead.
+    """
+    if limit <= 0:
+        return ""
+    if not text:
+        return "(no output)"[:limit]
+    if len(text) <= limit:
+        return text
+    omitted = len(text) - limit
+    while True:
+        suffix = _OBSERVATION_TRUNCATION.format(omitted=omitted)
+        kept = limit - len(suffix)
+        # The configured limit comfortably accommodates the suffix.  Keep the
+        # fallback correct if a future smaller limit does not.
+        if kept <= 0:
+            return suffix[-limit:]
+        actual_omitted = len(text) - kept
+        adjusted = _OBSERVATION_TRUNCATION.format(omitted=actual_omitted)
+        if len(adjusted) == len(suffix):
+            return f"{text[:kept]}{adjusted}"
+        omitted = actual_omitted
 
 
 def _arguments(raw: str) -> dict[str, Any] | str:
