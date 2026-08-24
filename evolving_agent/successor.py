@@ -40,7 +40,12 @@ def successor_problems(workspace: Workspace) -> tuple[str, ...]:
         published, built and started.
 
     """
-    entries = workspace.entries()
+    try:
+        # The model-facing listing is capped, but a published successor must
+        # validate every Python module, including one beyond that display cap.
+        entries = tuple(workspace.iter_entries())
+    except WorkspaceError as unreadable:
+        return (f"the workspace could not be inspected: {unreadable}",)
     if not entries:
         return ("the workspace is empty; a successor needs a complete source tree",)
     present = {entry.relative_path: entry.byte_size for entry in entries}
@@ -61,19 +66,25 @@ def successor_problems(workspace: Workspace) -> tuple[str, ...]:
 def _unparsable(workspace: Workspace, relative_path: str) -> str:
     """Return why one Python file cannot be used, or nothing when it can.
 
-    Only as much of a file as is scanned is read, so one enormous file cannot
-    take the run's memory with it — and one that fills the scan is left alone
-    rather than judged on the part that was read.
+    A published successor must parse *every* Python file.  To keep one
+    accidental or hostile giant file from exhausting the improvement process,
+    files beyond the supported validation size are rejected rather than being
+    silently accepted on a partial read.  Reading one byte beyond the limit
+    distinguishes an exactly-limit file (which is parsed in full) from a
+    larger one.
     """
     if not relative_path.endswith(_PYTHON_SUFFIX):
         return ""
     try:
         with workspace.resolve(relative_path).open("rb") as handle:
-            source = handle.read(_MAX_SCANNED_BYTES)
+            source = handle.read(_MAX_SCANNED_BYTES + 1)
     except (OSError, WorkspaceError) as unreadable:
         return f"{relative_path} could not be read: {unreadable}"
-    if len(source) >= _MAX_SCANNED_BYTES:
-        return ""
+    if len(source) > _MAX_SCANNED_BYTES:
+        return (
+            f"{relative_path} is larger than {_MAX_SCANNED_BYTES} bytes and "
+            "cannot be fully validated"
+        )
     try:
         ast.parse(source, filename=relative_path)
     except (SyntaxError, ValueError) as broken:

@@ -17,6 +17,7 @@ import shutil
 import stat
 import tempfile
 from collections.abc import Iterator
+from itertools import islice
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -124,36 +125,39 @@ class Workspace:
         return resolved
 
     def entries(self) -> tuple[FileEntry, ...]:
-        """Return every file in the tree, sorted, bytecode and metadata aside.
+        """Return a bounded, sorted source-file listing for model context.
 
-        Returns:
-            One entry per regular file the workspace actually holds, up to the
-            listing limit. Symbolic links are not among them: they are not
-            source, and one pointing out of the tree would otherwise be read as
-            though it were.
+        The bound is deliberately only a presentation limit. Integrity checks
+        must use :meth:`iter_entries`, otherwise a change beyond the first 500
+        paths can be mistaken for no change at all.
+        """
+        return tuple(islice(self.iter_entries(), _MAX_LISTED_FILES))
 
+    def iter_entries(self) -> Iterator[FileEntry]:
+        """Yield every regular source file, sorted, without a listing limit.
+
+        This is for local bookkeeping and validation, not model-facing output.
+        Symbolic links, bytecode, and repository metadata remain excluded just
+        as they are from :meth:`entries`.
         """
         root = self._root.resolve()
         if not root.is_dir():
-            return ()
-        found: list[FileEntry] = []
+            return
         for path in _contained_paths(root):
             relative = path.relative_to(root)
             if _is_skipped(relative):
                 continue
-            found.append(
-                FileEntry(
-                    relative_path=relative.as_posix(),
-                    byte_size=path.stat().st_size,
-                )
-            )
-            if len(found) == _MAX_LISTED_FILES:
-                break
-        return tuple(found)
+            try:
+                byte_size = path.stat().st_size
+            except OSError as inaccessible:
+                raise WorkspaceError(
+                    f"{relative.as_posix()!r} could not be inspected: {inaccessible}"
+                ) from inaccessible
+            yield FileEntry(relative_path=relative.as_posix(), byte_size=byte_size)
 
     def is_empty(self) -> bool:
         """Report whether the tree holds no file worth improving on."""
-        return not self.entries()
+        return next(self.iter_entries(), None) is None
 
     def read_text(self, relative_path: str, *, max_bytes: int = _MAX_READ_BYTES) -> str:
         """Return one file's text, truncated to a readable size.
@@ -312,9 +316,21 @@ class Workspace:
         """
         running = hashlib.sha256()
         root = self._root.resolve()
-        for entry in self.entries():
-            running.update(entry.relative_path.encode("utf-8"))
-            running.update((root / entry.relative_path).read_bytes())
+        for entry in self.iter_entries():
+            # Frame both fields, rather than concatenating them: without
+            # lengths, different path/content pairs can have the same byte
+            # stream (for example ``a`` + ``bc`` and ``ab`` + ``c``).
+            relative = entry.relative_path.encode("utf-8")
+            try:
+                content = (root / entry.relative_path).read_bytes()
+            except OSError as unreadable:
+                raise WorkspaceError(
+                    f"{entry.relative_path!r} could not be read for digest: {unreadable}"
+                ) from unreadable
+            running.update(len(relative).to_bytes(8, "big"))
+            running.update(relative)
+            running.update(len(content).to_bytes(8, "big"))
+            running.update(content)
         return running.hexdigest()
 
 
