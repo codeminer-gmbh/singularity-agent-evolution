@@ -1,0 +1,1 @@
+Run-mode exception boundaries matter for the probe stdout contract. In particular, construct `ModelClient` inside `run_probe`'s recovery `try`: tests can expose client/library incompatibilities before session setup. `main.main` is the final boundary and must log unexpected failures only to stderr, return failure, and print no probe answer.

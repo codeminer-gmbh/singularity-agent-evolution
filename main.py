@@ -90,6 +90,13 @@ def main(argv: Sequence[str]) -> int:
     except WorkspaceError as unusable:
         _LOG.error("The workspace could not be used: %s", unusable)
         return _FAILED
+    except Exception as unexpected:
+        # A run must always leave a legible result.  Mode-level recovery
+        # handles operational failures; this final boundary also prevents a
+        # newly introduced programming or library compatibility error from
+        # leaking a traceback (or any text) to probe stdout.
+        _LOG.exception("The run failed unexpectedly (%s).", type(unexpected).__name__)
+        return _FAILED
     if report.answer:
         sys.stdout.write(f"{report.answer}\n")
         sys.stdout.flush()

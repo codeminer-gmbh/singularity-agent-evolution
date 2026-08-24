@@ -110,8 +110,8 @@ def run_probe(settings: AgentSettings) -> RunReport:
     workspace = Workspace(settings.workspace)
     workspace.prepare()
     deadline = Deadline(settings.time_budget_seconds)
-    model = ModelClient(settings.model)
     try:
+        model = ModelClient(settings.model)
         session = _session(model, connect(workspace.root, deadline), deadline, settings)
         outcome = session.run(
             instructions=probe_instructions(),
@@ -119,6 +119,16 @@ def run_probe(settings: AgentSettings) -> RunReport:
         )
     except (ModelUnavailableError, McpError) as unreachable:
         return RunReport(succeeded=False, answer="", detail=str(unreachable))
+    except Exception as unexpected:
+        # The model and tool protocols are external input.  A response shape a
+        # client library does not yet understand must become a failed run, not
+        # an uncaught traceback (and, in probe mode, never stdout).
+        _LOG.exception("The probe session failed unexpectedly.")
+        return RunReport(
+            succeeded=False,
+            answer="",
+            detail=_unexpected_detail("the probe session", unexpected),
+        )
     if outcome.finished and outcome.summary.strip():
         return RunReport(
             succeeded=True,
@@ -136,7 +146,9 @@ def _improve(
     A model that cannot be reached and a tool server that will not publish its
     tools are both reported here rather than raised, so that whatever the
     session did manage to leave in the workspace is still judged, repaired or
-    put back by the caller.
+    put back by the caller. Unexpected protocol or library failures take the
+    same path: validation and restoration must still run after a model has
+    already edited files.
 
     Returns:
         What the session came to, and — when a dependency rather than the work
@@ -164,6 +176,9 @@ def _improve(
     except (ModelUnavailableError, McpError) as unavailable:
         _LOG.error("The improvement run could not proceed: %s", unavailable)
         return None, str(unavailable)
+    except Exception as unexpected:
+        _LOG.exception("The improvement session failed unexpectedly.")
+        return None, _unexpected_detail("the improvement session", unexpected)
 
 
 def _session(
@@ -235,27 +250,29 @@ def _restored(
     if not restorable:
         return RunReport(
             succeeded=False,
-            answer="No usable successor was produced.",
-            detail=_with_refusal(f"the successor is not usable: {listed}", refusal),
+            answer="",
+            detail=_with_refusal(
+                "the successor is unusable and the pre-existing workspace was not overwritten",
+                refusal,
+            ),
         )
     try:
         workspace.clear()
-        restored = workspace.copy_tree_from(settings.source_root)
+        copied = workspace.copy_tree_from(settings.source_root)
     except WorkspaceError as unrestorable:
         return RunReport(
             succeeded=False,
-            answer="No usable successor was produced.",
-            detail=(
-                f"the successor is not usable ({listed}) and the source could "
-                f"not be put back: {unrestorable}"
+            answer="",
+            detail=_with_refusal(
+                f"the successor is unusable and restoring the source failed: {unrestorable}",
+                refusal,
             ),
         )
-    _LOG.info("Put %s files of the original source back in the workspace.", restored)
     return RunReport(
         succeeded=False,
-        answer="No successor was produced: the source was put back unchanged.",
+        answer="",
         detail=_with_refusal(
-            f"the successor was discarded and the source restored: {listed}", refusal
+            f"the successor is unusable; restored {copied} source files", refusal
         ),
     )
 
@@ -287,6 +304,13 @@ def _final_answer(
     except ModelUnavailableError as unreachable:
         return RunReport(
             succeeded=False, answer="", detail=f"{outcome.reason}; {unreachable}"
+        )
+    except Exception as unexpected:
+        _LOG.exception("The final probe exchange failed unexpectedly.")
+        return RunReport(
+            succeeded=False,
+            answer="",
+            detail=f"{outcome.reason}; {_unexpected_detail('the final exchange', unexpected)}",
         )
     if not reply.text:
         # An empty artifact where a judgment was expected is worse than a run
@@ -330,3 +354,13 @@ def _detail(headline: str, outcome: SessionOutcome | None, refusal: str | None) 
 def _with_refusal(headline: str, refusal: str | None) -> str:
     """Return one detail line, naming the dependency that failed if one did."""
     return headline if refusal is None else f"{headline}; {refusal}"
+
+
+def _unexpected_detail(where: str, unexpected: Exception) -> str:
+    """Return a useful bounded report for an unexpected recoverable failure.
+
+    Exception text is deliberately kept out of stdout; probes reserve that
+    channel for an actual answer.  Its class is enough to distinguish a client
+    compatibility failure from an unavailable model in the run diagnostics.
+    """
+    return f"{where} failed unexpectedly ({type(unexpected).__name__})"
