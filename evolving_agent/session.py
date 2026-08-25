@@ -19,6 +19,14 @@ from evolving_agent.model import ModelReply, ToolCall, tool_schemas
 _LOG = logging.getLogger(__name__)
 
 _HISTORY_LIMIT = 32
+_HISTORY_CHARACTER_LIMIT = 180_000
+"""Soft serialized-size budget for carried history (roughly 45k tokens).
+
+An item count alone is not a context bound: one function call can contain an
+entire rewritten source file.  Keeping substantial headroom for the model's
+next reasoning turn is more useful than filling a typical context window with
+old tool traffic.
+"""
 _OBSERVATION_LIMIT = 8_000
 _LOGGED_ARGUMENT_CHARACTERS = 200
 _MAX_ARGUMENT_CHARACTERS = 200_000
@@ -322,46 +330,81 @@ def _json_safe(value: Any) -> bool:
 
 
 def _recent(conversation: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Bound history without separating paired function calls and outputs."""
-    copied = [dict(item) for item in conversation]
-    if len(copied) <= _HISTORY_LIMIT + 2:
-        return copied
-    head = copied[:2]
-    tail = copied[-_HISTORY_LIMIT:]
-    # A trimmed tail can begin in the middle of a provider turn.  In
-    # particular, a response may begin with a function call which is trimmed
-    # away, followed by reasoning items and then the call's result.  Looking
-    # only at ``tail[0]`` misses that case and sends an orphan result to the
-    # Responses API.  Detect it from the call IDs instead: every retained
-    # function-call output must have a preceding retained function call.
-    #
-    # Tool results for one provider output batch are appended consecutively by
-    # ``run``.  Once an orphan proves the start is partial, discard the whole
-    # incomplete prefix, including that result batch.  The next item begins a
-    # complete model turn (or is no history at all).
-    tail = _without_partial_provider_prefix(tail)
-    return head + tail
+    """Bound history at complete exchange boundaries.
 
+    Responses history is a flat list, but one model exchange is an atomic
+    protocol unit: all of its provider output (reasoning and function calls)
+    must travel with all matching function-call outputs.  Cutting the last
+    ``_HISTORY_LIMIT`` items can split either side of that pair.  In a large
+    parallel batch it can even retain some calls, discard their first results,
+    and leave later unmatched calls, making every subsequent request invalid.
 
-def _without_partial_provider_prefix(tail: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Remove a leading provider fragment with an unmatched tool result.
-
-    The session creates function-call output records itself, so their IDs are
-    the reliable protocol boundary even when a provider interleaves reasoning,
-    messages, or other output items around its calls.
+    Partition the history the way :meth:`run` constructs it and retain a
+    contiguous suffix of whole units.  The newest unit is retained even when it
+    alone exceeds the soft item target; a valid larger request is useful,
+    whereas a smaller protocol-invalid request can never recover.
     """
-    calls_seen: set[str] = set()
-    for position, item in enumerate(tail):
-        item_type = item.get("type")
-        call_id = item.get("call_id")
-        if item_type == "function_call" and isinstance(call_id, str):
-            calls_seen.add(call_id)
+    copied = [dict(item) for item in conversation]
+    head = copied[:2]
+    units = _history_units(copied[2:])
+    head_characters = _serialized_characters(head)
+    available_characters = max(0, _HISTORY_CHARACTER_LIMIT - head_characters)
+    retained: list[list[dict[str, Any]]] = []
+    used_items = 0
+    used_characters = 0
+    for unit in reversed(units):
+        unit_characters = _serialized_characters(unit)
+        would_exceed = (
+            used_items + len(unit) > _HISTORY_LIMIT
+            or used_characters + unit_characters > available_characters
+        )
+        if retained and would_exceed:
+            break
+        retained.append(unit)
+        used_items += len(unit)
+        used_characters += unit_characters
+    retained.reverse()
+    return head + [item for unit in retained for item in unit]
+
+
+def _serialized_characters(items: Sequence[Mapping[str, Any]]) -> int:
+    """Return a stable, conservative proxy for the request's token cost."""
+    # All conversation items have crossed a JSON-safety boundary before they
+    # reach history.  Compact separators avoid charging formatting whitespace;
+    # ensure_ascii still conservatively charges non-ASCII text as escapes.
+    return len(json.dumps(list(items), ensure_ascii=True, separators=(",", ":")))
+
+
+def _history_units(body: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Split session-created history into complete model/tool exchanges.
+
+    A tool exchange ends with the consecutive result batch appended by
+    ``run``.  A provider response without calls ends with the corrective user
+    nudge instead.  No private marker is inserted because every returned item
+    is sent directly to the Responses API.
+    """
+    units: list[list[dict[str, Any]]] = []
+    start = 0
+    position = 0
+    while position < len(body):
+        item = body[position]
+        if item.get("type") == _TOOL_RESULT:
+            position += 1
+            while position < len(body) and body[position].get("type") == _TOOL_RESULT:
+                position += 1
+            units.append(body[start:position])
+            start = position
             continue
-        if item_type != _TOOL_RESULT:
+        if item.get("role") == "user":
+            position += 1
+            units.append(body[start:position])
+            start = position
             continue
-        if not isinstance(call_id, str) or call_id not in calls_seen:
-            end = position
-            while end < len(tail) and tail[end].get("type") == _TOOL_RESULT:
-                end += 1
-            return tail[end:]
-    return tail
+        position += 1
+    if start < len(body):
+        # This is not expected at a request boundary, but keeping the trailing
+        # provider fragment together is safer than silently losing it.  The
+        # session's reply validation prevents malformed fragments in normal
+        # operation.
+        units.append(body[start:])
+    return units

@@ -1,0 +1,3 @@
+# Trim Responses history only at exchange boundaries
+
+A flat `responses.create(input=...)` history is not safely truncatable by item count. A provider turn may contain reasoning plus many parallel `function_call` items followed by a consecutive result batch; slicing can retain calls without their early results (or vice versa), and call-ID prefix cleanup cannot repair both directions. Partition session history at result batches/user nudges, then retain a contiguous suffix of complete units. Use a serialized-character soft budget too: a few file-writing call arguments can overflow context despite a low item count. Always keep the newest unit whole, even if it exceeds the soft target.
