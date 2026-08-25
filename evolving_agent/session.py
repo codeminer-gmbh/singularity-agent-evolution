@@ -1,24 +1,8 @@
-"""The loop: ask the model what to do, do it, tell it what happened.
+"""Run model exchanges and return tool observations to the model.
 
-One step is one exchange. The model is given the tools the MCP server published,
-in the provider's own function-calling format, and answers either by asking for
-tool calls or by saying something. A reply that asks for no tool and contains
-text is the answer, because there is nothing left for the agent to do with it.
-A blank no-tool response is instead made visible to the model and prompted once
-more: it is not an answer a caller can use. So there is no reply format to
-teach, nothing to parse out of prose, and no way for the model to name a tool
-that does not exist.
-
-The conversation is a list of the API's own input items rather than of messages,
-and grows the way that API is answered: the turn the model produced goes back
-verbatim — its tool calls, and the reasoning it did to arrive at them — followed
-by one result item per call, matched to it by the identifier the model gave. The
-provider stores none of it, so this list is the whole of the run's memory.
-
-Three things end a session, and each is reported rather than raised: the model
-gave its answer, the step limit was reached, or the time budget ran out. A run
-that stops on a budget has still done everything it did up to that point, and
-in improvement mode that work is in the workspace and is kept.
+The session deliberately carries the provider's complete response turn forward.
+That includes function calls and their matching outputs, so a later exchange has
+both the model's reasoning and the evidence gathered on its behalf.
 """
 
 import json
@@ -35,75 +19,36 @@ from evolving_agent.model import ModelReply, ToolCall, tool_schemas
 _LOG = logging.getLogger(__name__)
 
 _HISTORY_LIMIT = 32
-"""How many recent items are carried forward, besides the opening two.
-
-The system instruction and the message saying what the run is *for* are what a
-session means, so they are never dropped; the middle of a long session is the
-part a model needs least.
-"""
-
 _OBSERVATION_LIMIT = 8_000
 _LOGGED_ARGUMENT_CHARACTERS = 200
 _MAX_ARGUMENT_CHARACTERS = 200_000
-"""Largest JSON tool argument payload accepted from one model response.
+_MAX_TOOL_CALLS_PER_EXCHANGE = 24
+"""Bound side effects from one (possibly malformed) provider response.
 
-A tool call may legitimately contain a source file, so this is deliberately far
-larger than a log line or an observation.  It still bounds parsing work from a
-malformed gateway response before ``json.loads`` allocates a large object.
+Calls beyond this number still receive a normal function-call output, rather
+than being dropped.  Dropping one would leave an invalid provider turn in the
+history; reporting the refusal lets the model regroup on the next exchange.
 """
-
 _TOOL_RESULT = "function_call_output"
 _EMPTY_REPLY_NUDGE = (
     "Your previous response contained neither an answer nor a tool call. "
     "Give the complete answer now, or use a tool if more work is necessary."
 )
-
 _CONTINUES_A_TURN = frozenset({"function_call", _TOOL_RESULT})
-"""The item kinds that only mean anything alongside the rest of their turn.
-
-A tool call and its result refer to each other by an identifier, and either one
-without the other refers to nothing — which every provider rejects. Trimming the
-history therefore cuts back to where a turn starts rather than to a count.
-"""
 
 
 class Replies(Protocol):
-    """Whoever decides what this agent does next."""
-
-    def reply(
-        self,
-        *,
-        conversation: Sequence[Mapping[str, Any]],
-        tools: Sequence[Any] = (),
-    ) -> ModelReply:
-        """Return the answer to one exchange."""
-        ...
+    def reply(self, *, conversation: Sequence[Mapping[str, Any]], tools: Sequence[Any] = ()) -> ModelReply:
+        """Return one model exchange."""
 
 
 class Tools(Protocol):
-    """Whatever the steps are actually taken through."""
-
     def call(self, name: str, arguments: Mapping[str, Any]) -> ToolOutcome:
-        """Perform one tool call and return what it produced.
-
-        Raises:
-            McpError: If the tool boundary itself failed, as opposed to the
-                tool refusing the work.
-
-        """
-        ...
+        """Perform one tool call."""
 
 
 @dataclass(frozen=True)
 class SessionOutcome:
-    """How one session ended, what it says it achieved, and its usable context.
-
-    ``conversation`` is the bounded, protocol-valid history available when a
-    probe needs one final answer after its tool-step limit.  It is deliberately
-    not a log: keeping paired function calls and outputs lets the model use the
-    evidence it already gathered rather than restarting from the question.
-    """
-
     finished: bool
     summary: str
     steps: int
@@ -112,241 +57,210 @@ class SessionOutcome:
 
 
 class Deadline:
-    """The moment after which a run stops asking for another step."""
+    """The monotonic deadline shared by model and tool work."""
 
     def __init__(self, seconds: float) -> None:
-        """Start the clock.
-
-        Args:
-            seconds: How long from now the deadline is.
-
-        """
         self._ends_at = time.monotonic() + seconds
 
     def expired(self) -> bool:
-        """Report whether the deadline has passed."""
         return self.remaining() <= 0
 
     def remaining(self) -> float:
-        """Return how many seconds are left, never below zero."""
         return max(0.0, self._ends_at - time.monotonic())
 
 
 class ToolAgentSession:
-    """Runs one model-driven session against one set of MCP tools."""
+    """Run a bounded model-driven session against published MCP tools."""
 
     def __init__(
-        self,
-        model: Replies,
-        tools: Tools,
-        published: Sequence[ToolDescription] = (),
-        *,
-        deadline: Deadline,
-        max_steps: int,
+        self, model: Replies, tools: Tools, published: Sequence[ToolDescription] = (), *,
+        deadline: Deadline, max_steps: int,
     ) -> None:
-        """Hold the model, the tools and the bounds one session runs under.
-
-        Args:
-            model: Who is asked what to do next.
-            tools: The published capabilities the steps are taken through.
-            published: Those capabilities as the server described them, which
-                is what the model is offered.
-            deadline: When the session stops asking for another step.
-            max_steps: How many steps it may take at most.
-
-        """
         self._model = model
         self._tools = tools
         self._schemas = tool_schemas(published)
         self._deadline = deadline
         self._max_steps = max_steps
 
-    def run(
-        self, *, instructions: str, opening: str, max_steps: int | None = None
-    ) -> SessionOutcome:
-        """Take steps until the model answers, or a bound is reached.
-
-        Args:
-            instructions: The system instruction the session is held under.
-            opening: The first message, describing the work.
-            max_steps: An optional smaller exchange limit for this run.  It is
-                used when a repair continues an improvement session, so the
-                run as a whole cannot spend more exchanges than it promised.
-
-        Returns:
-            How the session ended and what it reported.
-
-        Raises:
-            ModelUnavailableError: If the model could not be reached at all.
-                Nothing the agent does can make a missing model answer, so this
-                is the run's result rather than something to work around.
-
-        """
+    def run(self, *, instructions: str, opening: str, max_steps: int | None = None) -> SessionOutcome:
         conversation: list[dict[str, Any]] = [
             {"role": "system", "content": instructions},
             {"role": "user", "content": opening},
         ]
         steps = 0
-        step_limit = self._max_steps if max_steps is None else min(
-            self._max_steps, max(0, max_steps)
-        )
+        step_limit = self._max_steps if max_steps is None else min(self._max_steps, max(0, max_steps))
         while steps < step_limit:
             if self._deadline.expired():
-                return SessionOutcome(
-                    finished=False,
-                    summary="",
-                    steps=steps,
-                    reason="the time budget ran out",
-                    conversation=tuple(_recent(conversation)),
-                )
+                return self._stopped(conversation, steps, "the time budget ran out")
             steps += 1
-            reply = self._model.reply(
-                conversation=_recent(conversation), tools=self._schemas
-            )
+            reply = self._model.reply(conversation=_recent(conversation), tools=self._schemas)
             if not reply.tool_calls:
                 if reply.text:
-                    _LOG.info("Step %s: done after %s steps", steps, steps)
-                    return SessionOutcome(
-                        finished=True,
-                        summary=reply.text,
-                        steps=steps,
-                        reason="the agent reported that the work was done",
-                        conversation=tuple(_recent(conversation)),
-                    )
-                # An output made only of reasoning (or another non-text item)
-                # is not a usable answer.  Preserve it, including encrypted
-                # reasoning, then let the model recover rather than claiming a
-                # successful run whose stdout is blank.
-                _LOG.warning("Step %s: the model gave no answer or tool call", steps)
-                conversation.extend(dict(item) for item in reply.output)
+                    _LOG.info("Step %s: done", steps)
+                    return SessionOutcome(True, reply.text, steps, "the agent reported that the work was done", tuple(_recent(conversation)))
+                # Keep even a blank response when supplied: it may contain
+                # provider reasoning needed to make the nudge valid.
+                conversation.extend(_carried_output(reply))
                 conversation.append({"role": "user", "content": _EMPTY_REPLY_NUDGE})
                 continue
-            # The turn goes back as the model made it — the calls it asked for
-            # and the reasoning behind them — and each result follows, carrying
-            # the identifier that says which call it belongs to.
-            conversation.extend(dict(item) for item in reply.output)
-            conversation.extend(
-                {
-                    "type": _TOOL_RESULT,
-                    "call_id": call.identifier,
-                    "output": self._observe(steps, call),
-                }
-                for call in reply.tool_calls
-            )
-        return SessionOutcome(
-            finished=False,
-            summary="",
-            steps=steps,
-            reason=f"the step limit of {step_limit} was reached",
-            conversation=tuple(_recent(conversation)),
-        )
 
-    def _observe(self, step: int, call: ToolCall) -> str:
-        """Take one step and return what the model is told about it.
+            conversation.extend(_carried_output(reply))
+            for position, call in enumerate(reply.tool_calls, start=1):
+                output = self._tool_output(call, position)
+                conversation.append({"type": _TOOL_RESULT, "call_id": call.identifier, "output": output})
+        reason = "the step limit was reached"
+        if self._deadline.expired():
+            reason = "the time budget ran out"
+        return self._stopped(conversation, steps, reason)
 
-        Every way a step can go wrong is a sentence the model reads and can act
-        on, including the tool boundary breaking under an argument the server
-        did not expect. A run that raised there would take with it the report it
-        owes the orchestrator — and, in improvement mode, the restore that keeps
-        a half-written tree out of the next cycle.
-        """
-        _LOG.info("Step %s: %s %s", step, call.name, _short(call.arguments))
-        arguments = _arguments(call.arguments)
-        if isinstance(arguments, str):
-            return f"[error] {arguments}"
-        try:
-            outcome = self._tools.call(call.name, arguments)
-            # ``Tools`` promises a ToolOutcome, but keep a faulty tool adapter
-            # from terminating the entire model session.  The model can often
-            # retry with different arguments or choose another tool, whereas a
-            # traceback here loses both that opportunity and an improvement
-            # run's normal validation/restore path.
-            text = outcome.text[:_OBSERVATION_LIMIT] or "(no output)"
-            return f"[error] {text}" if outcome.is_error else text
-        except McpError as broken:
-            _LOG.warning("Step %s: the tool boundary failed: %s", step, broken)
-            return f"[error] {broken}"
-        except Exception as unexpected:
-            # Do not catch BaseException: interruption and process shutdown
-            # must still have their usual meaning.  This is a last-resort
-            # boundary around third-party/custom tool implementations.
-            description = str(unexpected) or type(unexpected).__name__
-            _LOG.exception("Step %s: tool %s failed unexpectedly", step, call.name)
+    def _stopped(self, conversation: list[dict[str, Any]], steps: int, reason: str) -> SessionOutcome:
+        _LOG.info("Session stopped after %s steps: %s", steps, reason)
+        return SessionOutcome(False, "", steps, reason, tuple(_recent(conversation)))
+
+    def _tool_output(self, call: ToolCall, position: int) -> str:
+        """Execute one call, turning every refusal into model-visible text."""
+        if position > _MAX_TOOL_CALLS_PER_EXCHANGE:
             return (
-                "[error] the tool call failed unexpectedly "
-                f"({description[:_OBSERVATION_LIMIT]}); try another approach"
+                "Tool call was not run: this response requested more than "
+                f"{_MAX_TOOL_CALLS_PER_EXCHANGE} calls. Combine or prioritize the remaining work."
             )
+        # A response can arrive just before the deadline.  Do not let its
+        # subsequent file writes start after the session promised to stop.
+        if self._deadline.expired():
+            return "Tool call was not run because the session time budget ran out. Give the best final answer now."
+        return self._observe(call)
+
+    def _observe(self, call: ToolCall) -> str:
+        """Run one model request while containing adapter failures.
+
+        Kept as a method because alternative sessions and focused tests use this
+        boundary directly; the implementation itself is stateless.
+        """
+        return _observe(self._tools, call)
 
 
-def _arguments(raw: str) -> dict[str, Any] | str:
-    """Return one call's arguments, or the sentence saying why they are unusable.
+def _carried_output(reply: ModelReply) -> list[dict[str, Any]]:
+    """Copy the provider turn, with a safe fallback for simple test adapters."""
+    if reply.output:
+        return [dict(item) for item in reply.output]
+    # ModelClient always supplies output.  The fallback keeps the protocol
+    # usable for a small alternate Replies implementation rather than emitting
+    # result items whose calls are absent.
+    return [
+        {"type": "function_call", "call_id": call.identifier, "name": call.name, "arguments": call.arguments}
+        for call in reply.tool_calls
+    ]
 
-    A model that produced arguments which are not a JSON object has made a
-    mistake it can correct, so it is told about it in the tool's own result
-    rather than having the run end.
+
+def _observe(tools: Tools, call: ToolCall) -> str:
+    """Parse, validate, execute, and compact one tool observation."""
+    if not isinstance(call.identifier, str) or not call.identifier:
+        return "Tool call was not run: it had no usable call identifier."
+    if not isinstance(call.name, str) or not call.name:
+        return "Tool call was not run: it had no usable tool name."
+    if not isinstance(call.arguments, str):
+        return "Tool call was not run: its arguments were not JSON text."
+    if len(call.arguments) > _MAX_ARGUMENT_CHARACTERS:
+        return f"Tool call was not run: its arguments exceed {_MAX_ARGUMENT_CHARACTERS} characters."
+    arguments, problem = _arguments(call.arguments)
+    if problem is not None:
+        return f"Tool call was not run: {problem}"
+    # _arguments guarantees a mapping, but keep this assertion local to the
+    # untrusted boundary rather than relying on a type cast.
+    if arguments is None:
+        return "Tool call was not run: arguments must be a JSON object."
+    rendered = call.arguments[:_LOGGED_ARGUMENT_CHARACTERS]
+    _LOG.info("Calling tool %s with %s%s", call.name, rendered, "…" if len(call.arguments) > len(rendered) else "")
+    try:
+        outcome = tools.call(call.name, arguments)
+        if not isinstance(outcome, ToolOutcome):
+            raise TypeError("tool adapter returned no ToolOutcome")
+        text = outcome.text
+        if not isinstance(text, str) or not isinstance(outcome.is_error, bool):
+            raise TypeError("tool adapter returned an invalid ToolOutcome")
+    except (McpError, TypeError, ValueError) as failed:
+        return f"Tool call could not be completed: {failed}"
+    except Exception as unexpected:
+        _LOG.exception("Unexpected tool adapter failure for %s", call.name)
+        return f"Tool call could not be completed due to an unexpected {type(unexpected).__name__}."
+    prefix = "Tool error: " if outcome.is_error else ""
+    return prefix + _truncate(text)
+
+
+def _truncate(text: str) -> str:
+    if len(text) <= _OBSERVATION_LIMIT:
+        return text
+    omitted = len(text) - _OBSERVATION_LIMIT
+    return f"{text[:_OBSERVATION_LIMIT]}\n[truncated {omitted} characters]"
+
+
+def _arguments(raw: Any) -> tuple[Mapping[str, Any] | None, str | None]:
+    """Decode a model function argument object without trusting its shape.
+
+    ``json.loads`` can raise ``RecursionError`` for pathological nesting, and
+    accepts NaN by default.  Both are malformed model calls, not process-level
+    failures: returning an observation gives the model a chance to correct it.
     """
     if not isinstance(raw, str):
-        return "the arguments are not JSON text; send an object again"
+        return None, "arguments were not JSON text."
     if len(raw) > _MAX_ARGUMENT_CHARACTERS:
-        return (
-            "the arguments are too large to process; split the work into "
-            "smaller tool calls"
-        )
+        return None, f"arguments exceed {_MAX_ARGUMENT_CHARACTERS} characters."
     try:
-        parsed = json.loads(raw or "{}")
-    except (ValueError, RecursionError) as malformed:
-        # A deeply nested JSON value raises RecursionError in CPython rather
-        # than JSONDecodeError.  It is still bad model input, not a reason to
-        # abandon a probe answer or an improvement restoration.
-        return f"the arguments are not valid JSON ({malformed}); send them again"
-    if not isinstance(parsed, dict):
-        return "the arguments must be a JSON object; send them again"
-    if not _json_finite(parsed):
-        # Python's decoder deliberately accepts the JavaScript extensions NaN
-        # and Infinity.  Function-call arguments nevertheless cross a JSON
-        # protocol boundary, where those values have no portable meaning (and
-        # some adapters serialize them differently).  Treat them as malformed
-        # model input before a tool sees a surprising float.
-        return "the arguments must contain only finite JSON numbers; send them again"
-    return parsed
+        decoded = json.loads(raw)
+    except (json.JSONDecodeError, RecursionError) as invalid:
+        description = invalid.msg if isinstance(invalid, json.JSONDecodeError) else "nesting is too deep"
+        return None, f"arguments are invalid JSON ({description})."
+    if not isinstance(decoded, Mapping):
+        return None, "arguments must be a JSON object."
+    try:
+        safe = _json_safe(decoded)
+    except RecursionError:
+        return None, "arguments are nested too deeply."
+    if not safe:
+        return None, "arguments contain a non-finite or non-JSON value."
+    return decoded, None
 
 
-def _json_finite(value: Any) -> bool:
-    """Return whether a decoded JSON value contains no NaN or infinity.
+def _json_safe(value: Any) -> bool:
+    """Validate JSON values iteratively, including Python's non-finite floats.
 
-    This is iterative so an unusually deep, but decoder-accepted, object does
-    not turn recovery from malformed arguments into another RecursionError.
+    The parsed tree is model-controlled.  An iterative walk avoids making the
+    validation path itself vulnerable to a deeply nested (but parseable) JSON
+    object.
     """
     pending = [value]
     while pending:
-        current = pending.pop()
-        if isinstance(current, float) and not math.isfinite(current):
+        item = pending.pop()
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                return False
+        elif isinstance(item, Mapping):
+            for key, child in item.items():
+                if not isinstance(key, str):
+                    return False
+                pending.append(child)
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif item is not None and not isinstance(item, (str, int, bool)):
             return False
-        if isinstance(current, dict):
-            pending.extend(current.values())
-        elif isinstance(current, list):
-            pending.extend(current)
     return True
 
 
 def _recent(conversation: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Return the items carried into the next exchange.
-
-    The tail is cut back to where a turn begins. A tool call and its result name
-    each other, so a tail that opens on either half of a pair opens on something
-    that refers to an item no longer there — which every provider rejects — and
-    the halves are dropped until what is left starts with a turn of its own.
-    """
-    if len(conversation) <= _HISTORY_LIMIT + 2:
-        return [dict(item) for item in conversation]
-    tail = list(conversation[-_HISTORY_LIMIT:])
-    while tail and tail[0].get("type") in _CONTINUES_A_TURN:
-        tail.pop(0)
-    return [dict(item) for item in (*conversation[:2], *tail)]
-
-
-def _short(text: str) -> str:
-    """Return one value cut down to something a log line can carry."""
-    if len(text) <= _LOGGED_ARGUMENT_CHARACTERS:
-        return text
-    return f"{text[:_LOGGED_ARGUMENT_CHARACTERS]}…"
+    """Bound history without separating paired function calls and outputs."""
+    copied = [dict(item) for item in conversation]
+    if len(copied) <= _HISTORY_LIMIT + 2:
+        return copied
+    head = copied[:2]
+    tail = copied[-_HISTORY_LIMIT:]
+    # A trimmed tail can begin inside a provider turn.  Results are appended
+    # after every item in that turn, not necessarily immediately after a call
+    # (providers may include reasoning items), so discard through the whole
+    # initial batch of results.  This prevents both orphan outputs and orphan
+    # calls from being sent back to the Responses API.
+    if tail and tail[0].get("type") in _CONTINUES_A_TURN:
+        while tail and tail[0].get("type") != _TOOL_RESULT:
+            tail.pop(0)
+        while tail and tail[0].get("type") == _TOOL_RESULT:
+            tail.pop(0)
+    return head + tail
