@@ -183,7 +183,7 @@ class WorkspaceTools:
             ToolDefinition(
                 name="read_document",
                 description=(
-                    "Extract readable text from a workspace document: DOCX, PPTX, XLSX, "
+                    "Extract readable text from a workspace document: PDF, DOCX, PPTX, XLSX, "
                     "ODT/ODS/ODP, EPUB, or HTML. Use start_character to page through "
                     "long documents. Archive expansion is safely bounded."
                 ),

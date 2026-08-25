@@ -82,8 +82,8 @@ class DocumentExtractionTests(unittest.TestCase):
         self.assertIn("Hello & goodbye", text)
         self.assertNotIn("secret", text)
 
-    def test_rejects_unsupported_and_invalid_packages(self) -> None:
-        with self.assertRaisesRegex(DocumentError, "Unsupported"):
+    def test_rejects_malformed_pdf_and_invalid_packages(self) -> None:
+        with self.assertRaisesRegex(DocumentError, "not a PDF"):
             extract_document(b"text", "notes.pdf")
         with self.assertRaisesRegex(DocumentError, "valid document ZIP"):
             extract_document(b"not a zip", "notes.docx")
@@ -117,7 +117,7 @@ class ReadDocumentToolTests(unittest.TestCase):
             root = Path(directory)
             (root / "bad.pdf").write_bytes(b"x")
             tools = WorkspaceTools(Workspace(root), CommandRunner(root))
-            with self.assertRaisesRegex(ToolFailureError, "Unsupported"):
+            with self.assertRaisesRegex(ToolFailureError, "not a PDF"):
                 tools.call("read_document", {"path": "bad.pdf"})
 
 

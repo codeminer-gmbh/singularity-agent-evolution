@@ -19,7 +19,7 @@ from xml.etree import ElementTree as ET
 _MAX_MEMBERS = 2_000
 _MAX_MEMBER_BYTES = 8_000_000
 _MAX_EXPANDED_BYTES = 32_000_000
-_SUPPORTED = ".docx, .pptx, .xlsx, .odt, .ods, .odp, .epub, .html, .htm"
+_SUPPORTED = ".pdf, .docx, .pptx, .xlsx, .odt, .ods, .odp, .epub, .html, .htm"
 
 
 class DocumentError(Exception):
@@ -31,6 +31,13 @@ def extract_document(data: bytes, filename: str) -> str:
     suffix = PurePosixPath(filename.lower()).suffix
     if suffix in {".html", ".htm"}:
         return _html_text(data.decode("utf-8", errors="replace"))
+    if suffix == ".pdf":
+        # PDF syntax is unrelated to the ZIP/XML package formats below.
+        from .pdf import PdfError, extract_pdf
+        try:
+            return extract_pdf(data, filename)
+        except PdfError as malformed:
+            raise DocumentError(str(malformed)) from malformed
     if suffix not in {".docx", ".pptx", ".xlsx", ".odt", ".ods", ".odp", ".epub"}:
         raise DocumentError(f"Unsupported document type {suffix or '(none)'}. Supported: {_SUPPORTED}.")
     members = _read_zip(data)
