@@ -101,6 +101,15 @@ class ModelClient:
                 f"The model client for {self.endpoint} could not be configured: "
                 f"{unavailable}"
             ) from unavailable
+        except Exception as unexpected:
+            # Custom HTTP transports used by compatible endpoints may fail
+            # during client construction with their own exception classes.
+            # Treat that as the same unavailable-model condition while still
+            # leaving BaseException (including interrupts) alone.
+            raise ModelUnavailableError(
+                f"The model client for {self.endpoint} could not be configured: "
+                f"{unexpected}"
+            ) from unexpected
 
     @property
     def endpoint(self) -> str:
@@ -131,6 +140,14 @@ class ModelClient:
             # receive a structured unavailable-model result, never a traceback
             # that bypasses the probe report or improvement restore path.
             raise ModelUnavailableError(self._failure(unavailable)) from unavailable
+        except Exception as unexpected:
+            # A compatible SDK or transport adapter can also fail with an
+            # implementation-specific exception (for example while decoding a
+            # nominally successful response).  It is still a failed model
+            # exchange, rather than an agent bug that should bypass the modes'
+            # clean probe/improvement recovery paths.  Do not catch
+            # BaseException: interrupts and process termination remain prompt.
+            raise ModelUnavailableError(self._failure(unexpected)) from unexpected
         try:
             if not answered.output:
                 raise ModelUnavailableError(
@@ -138,11 +155,17 @@ class ModelClient:
                 )
             _LOG.debug("The model produced %s output item(s).", len(answered.output))
             return _reply_of(answered)
-        except (AttributeError, TypeError, ValueError, RecursionError) as malformed:
-            # Provider output is untrusted.  In particular, json.dumps can
-            # raise RecursionError for a deeply nested compatible-gateway
-            # response; report it like any other unusable response instead of
-            # bypassing the probe/improvement recovery path.
+        except ModelUnavailableError:
+            # Preserve the explicit empty-output failure above instead of
+            # relabeling it as a malformed payload.
+            raise
+        except Exception as malformed:
+            # Provider output is untrusted.  A compatible gateway may expose
+            # arbitrary exceptions while lazily iterating output or dumping an
+            # item, not just the usual AttributeError/TypeError.  Keep all
+            # ordinary adapter failures on the structured model-unavailable
+            # path; interrupts and process exits are BaseException and remain
+            # untouched.
             raise ModelUnavailableError(
                 f"The model at {self.endpoint} returned an unusable response: "
                 f"{malformed}"
