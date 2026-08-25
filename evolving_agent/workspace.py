@@ -342,9 +342,26 @@ def _replace_text_atomically(path: Path, content: bytes) -> int:
     system temporary directory, because :func:`os.replace` is atomic only when
     both names are on the same filesystem.
     """
+    # ``mkstemp`` deliberately creates a private (0600) file.  Replacing an
+    # existing executable or otherwise permissioned source file with it would
+    # silently change that file's mode, so capture its permission bits first.
+    # lstat also refuses a link that appeared after ``resolve`` checked the
+    # path; replacing such a link is safe but accepting it would violate this
+    # class's no-links invariant.
+    try:
+        existing = os.lstat(path)
+    except FileNotFoundError:
+        existing_mode: int | None = None
+    else:
+        if stat.S_ISLNK(existing.st_mode):
+            raise WorkspaceError(f"{path.name!r} is a symbolic link and cannot be replaced.")
+        existing_mode = stat.S_IMODE(existing.st_mode)
+
     descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(descriptor, "wb") as target:
+            if existing_mode is not None:
+                os.fchmod(target.fileno(), existing_mode)
             target.write(content)
             target.flush()
             os.fsync(target.fileno())
