@@ -17,6 +17,7 @@ from typing import Any
 
 from evolving_agent.commands import CommandRunner
 from evolving_agent.documents import DocumentError, extract_document, page_text
+from evolving_agent.patches import PatchError, prepare_unified_diff
 from evolving_agent.web import WebFetchError, fetch_url, web_search
 from evolving_agent.workspace import ExactTextEdit, Workspace, WorkspaceError
 
@@ -295,6 +296,27 @@ class WorkspaceTools:
                 },
             ),
             ToolDefinition(
+                name="apply_patch",
+                description=(
+                    "Apply a standard unified diff to one or more existing UTF-8 files. "
+                    "Every hunk and file is preflighted, then all files commit "
+                    "transactionally. Supports multiple hunks and git-style a/ and b/ "
+                    "paths; use write_file/delete_path for file creation or deletion."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "patch": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 180000,
+                            "description": "A unified diff with ---/+++/@@ headers.",
+                        }
+                    },
+                    "required": ["patch"],
+                },
+            ),
+            ToolDefinition(
                 name="delete_path",
                 description="Remove one file or directory from the workspace.",
                 input_schema={
@@ -362,6 +384,7 @@ class WorkspaceTools:
             "write_file": self._write_file,
             "edit_file": self._edit_file,
             "apply_edits": self._apply_edits,
+            "apply_patch": self._apply_patch,
             "delete_path": self._delete_path,
             "run_command": self._run_command,
         }
@@ -373,7 +396,7 @@ class WorkspaceTools:
             )
         try:
             return handler(arguments)
-        except (WorkspaceError, WebFetchError, DocumentError) as refused:
+        except (WorkspaceError, WebFetchError, DocumentError, PatchError) as refused:
             raise ToolFailureError(str(refused)) from refused
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
@@ -528,6 +551,43 @@ class WorkspaceTools:
             lines.append(
                 f"{index}. {result.relative_path}: replaced {result.replacements} "
                 f"{noun}; final size {result.resulting_bytes} bytes."
+            )
+        return "\n".join(lines)
+
+    def _apply_patch(self, arguments: Mapping[str, Any]) -> str:
+        """Preflight a unified diff and transactionally commit all file updates."""
+        patch = _text_argument(arguments, "patch")
+        if len(patch) > 180_000:
+            raise ToolFailureError("'patch' may contain at most 180000 characters.")
+
+        def read_text(path: str) -> str:
+            data = self._workspace.read_bytes(path, max_bytes=16_000_000)
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError as invalid:
+                raise PatchError(f"{path!r} is not UTF-8 text: {invalid}") from invalid
+            if not text:
+                raise PatchError(
+                    f"{path!r} is empty; use write_file to replace an empty file."
+                )
+            return text
+
+        files = prepare_unified_diff(patch, read_text)
+        edits = [
+            ExactTextEdit(file.path, file.original, file.updated, False)
+            for file in files
+        ]
+        results = self._workspace.apply_text_edits(edits)
+        total_hunks = sum(file.hunks for file in files)
+        lines = [
+            f"Applied {total_hunks} hunk{'s' if total_hunks != 1 else ''} "
+            f"across {len(files)} file{'s' if len(files) != 1 else ''}."
+        ]
+        for file, result in zip(files, results):
+            lines.append(
+                f"- {file.path}: {file.hunks} hunk"
+                f"{'s' if file.hunks != 1 else ''}; final size "
+                f"{result.resulting_bytes} bytes."
             )
         return "\n".join(lines)
 
