@@ -144,6 +144,12 @@ class Workspace:
         wanted = relative_path.strip()
         if not wanted:
             raise WorkspaceError("A path is required.")
+        # A NUL can arrive in a JSON string (``\u0000``) even though no
+        # filesystem path may contain one.  Refuse it before ``Path`` or
+        # ``os.lstat`` sees it: those APIs raise ``ValueError``, which would
+        # otherwise turn a correctable bad tool call into an internal error.
+        if "\x00" in wanted:
+            raise WorkspaceError("A path cannot contain a NUL character.")
         parts = PurePosixPath(wanted).parts
         if wanted.startswith("/") or _PARENT_SEGMENT in parts:
             raise WorkspaceError(

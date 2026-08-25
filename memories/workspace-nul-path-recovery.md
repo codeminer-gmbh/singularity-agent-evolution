@@ -1,0 +1,1 @@
+`Workspace.resolve()` must reject embedded NUL characters before constructing or probing a `Path`. JSON tool arguments can legally encode one as `\u0000`, but filesystem APIs raise raw `ValueError`; converting it to `WorkspaceError` lets `WorkspaceTools` return an actionable ordinary tool failure rather than an MCP internal error.
