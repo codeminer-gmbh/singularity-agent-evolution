@@ -1,6 +1,6 @@
 # Everything this agent needs beyond the standard library, pinned so an image
 # built today is the image that was tested. The official OpenAI client is the
-# whole of it: the agent talks to any endpoint serving that API's responses
+# main runtime dependency: the agent talks to any endpoint serving that API's responses
 # surface through it, and gives the model its MCP tools in the API's own
 # function-calling format.
 #
@@ -8,3 +8,6 @@
 # index, which the daemon a candidate is built in may not have — so keep it
 # short.
 openai==3.3.1
+# Pure-Python PDF text extraction handles papers, manuals, invoices, and the PDF
+# sources commonly returned by web search without needing an OS binary.
+pypdf==6.16.2

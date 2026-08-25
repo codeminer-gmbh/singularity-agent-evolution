@@ -1,4 +1,4 @@
-"""Bounded, dependency-free text extraction from common document containers.
+"""Bounded text extraction from common document containers.
 
 Office and ebook formats are ZIP packages around XML/HTML.  Parsing those packages
 here gives the model access to user-provided documents without requiring binaries or
@@ -16,10 +16,14 @@ from html.parser import HTMLParser
 from pathlib import PurePosixPath
 from xml.etree import ElementTree as ET
 
+from pypdf import PdfReader
+
 _MAX_MEMBERS = 2_000
 _MAX_MEMBER_BYTES = 8_000_000
 _MAX_EXPANDED_BYTES = 32_000_000
-_SUPPORTED = ".docx, .pptx, .xlsx, .odt, .ods, .odp, .epub, .html, .htm"
+_SUPPORTED = ".pdf, .docx, .pptx, .xlsx, .odt, .ods, .odp, .epub, .html, .htm"
+_MAX_PDF_PAGES = 2_000
+_MAX_PDF_CHARACTERS = 4_000_000
 
 
 class DocumentError(Exception):
@@ -31,6 +35,8 @@ def extract_document(data: bytes, filename: str) -> str:
     suffix = PurePosixPath(filename.lower()).suffix
     if suffix in {".html", ".htm"}:
         return _html_text(data.decode("utf-8", errors="replace"))
+    if suffix == ".pdf":
+        return _pdf(data, filename)
     if suffix not in {".docx", ".pptx", ".xlsx", ".odt", ".ods", ".odp", ".epub"}:
         raise DocumentError(f"Unsupported document type {suffix or '(none)'}. Supported: {_SUPPORTED}.")
     members = _read_zip(data)
@@ -46,6 +52,49 @@ def extract_document(data: bytes, filename: str) -> str:
         return _epub(members)
     except (ET.ParseError, UnicodeError, ValueError) as malformed:
         raise DocumentError(f"{filename!r} contains malformed document markup: {malformed}") from malformed
+
+
+def _pdf(data: bytes, filename: str) -> str:
+    """Extract PDF pages in reading order, including explicit page boundaries.
+
+    PDF is deliberately handled by a maintained parser rather than ad-hoc stream
+    inspection: real-world PDFs commonly use compressed object streams, embedded
+    fonts, and cross-reference tables. Input and output are already bounded by the
+    workspace tool; the limits below additionally prevent enormous page collections
+    or extracted text from consuming the agent's context and memory indefinitely.
+    """
+    try:
+        reader = PdfReader(io.BytesIO(data), strict=False)
+        if reader.is_encrypted:
+            # Many nominally encrypted public PDFs permit opening with an empty user
+            # password. Accept those, but never solicit or guess credentials here.
+            if not reader.decrypt(""):
+                raise DocumentError("Password-protected PDFs are not supported.")
+        page_count = len(reader.pages)
+        if page_count > _MAX_PDF_PAGES:
+            raise DocumentError(
+                f"PDF has too many pages ({page_count} > {_MAX_PDF_PAGES})."
+            )
+        sections: list[str] = []
+        total = 0
+        for number, page in enumerate(reader.pages, 1):
+            extracted = (page.extract_text() or "").strip()
+            if not extracted:
+                extracted = "(no extractable text; this page may contain only images)"
+            section = f"[Page {number} of {page_count}]\n{extracted}"
+            total += len(section)
+            if total > _MAX_PDF_CHARACTERS:
+                raise DocumentError(
+                    "PDF extracts beyond the 4,000,000-character safety limit."
+                )
+            sections.append(section)
+        return _clean("\n\n".join(sections)) or "(The PDF has no pages.)"
+    except DocumentError:
+        raise
+    except Exception as malformed:
+        # pypdf raises precise exception classes plus ordinary parsing exceptions
+        # for malformed object graphs. Present one recoverable domain error.
+        raise DocumentError(f"Could not read PDF {filename!r}: {malformed}") from malformed
 
 
 def page_text(text: str, *, start_character: int, max_characters: int) -> str:

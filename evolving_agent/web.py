@@ -16,7 +16,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote_plus, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-_MAX_DOWNLOAD_BYTES = 2_000_000
+from .documents import DocumentError, extract_document
+
+# Public papers and manuals are frequently larger than ordinary HTML. The decoded
+# response remains tightly bounded, while 16 MB covers far more useful PDFs.
+_MAX_DOWNLOAD_BYTES = 16_000_000
 _DEFAULT_CHARACTERS = 20_000
 _MAX_REDIRECTS = 5
 _USER_AGENT = "EvolvingAgent/1.0 (bounded text fetcher)"
@@ -198,15 +202,18 @@ def fetch_url(
                 raise WebFetchError(
                     f"response exceeded the {_MAX_DOWNLOAD_BYTES}-byte download limit"
                 )
-            if not _is_textual(content_type) and not _is_html(content_type, data):
+            is_pdf = content_type == "application/pdf" or b"%PDF-" in data[:1024]
+            if not is_pdf and not _is_textual(content_type) and not _is_html(content_type, data):
                 raise WebFetchError(
-                    f"response is not a text format (Content-Type: {content_type or 'unknown'})"
+                    "response is neither a text format nor a PDF "
+                    f"(Content-Type: {content_type or 'unknown'})"
                 )
-            charset = response.headers.get_content_charset() or "utf-8"
-            try:
-                decoded = data.decode(charset, errors="replace")
-            except LookupError:
-                decoded = data.decode("utf-8", errors="replace")
+            if not is_pdf:
+                charset = response.headers.get_content_charset() or "utf-8"
+                try:
+                    decoded = data.decode(charset, errors="replace")
+                except LookupError:
+                    decoded = data.decode("utf-8", errors="replace")
     except WebFetchError:
         raise
     except HTTPError as exc:
@@ -216,7 +223,12 @@ def fetch_url(
         raise WebFetchError(f"could not fetch {url}: {reason}") from exc
 
     title = ""
-    if _is_html(content_type, data):
+    if is_pdf:
+        try:
+            body = extract_document(data, "download.pdf")
+        except DocumentError as exc:
+            raise WebFetchError(f"could not extract PDF response: {exc}") from exc
+    elif _is_html(content_type, data):
         parser = _ReadableHTML(final_url)
         try:
             parser.feed(decoded)

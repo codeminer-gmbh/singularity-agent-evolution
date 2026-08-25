@@ -131,7 +131,7 @@ class WorkspaceTools:
                 name="fetch_url",
                 description=(
                     "Fetch an HTTP or HTTPS URL for research and return bounded readable "
-                    "text. HTML is converted to text and useful links are retained. "
+                    "text. HTML and PDF responses are converted to readable text. "
                     "Network access only works when the deployment grants it."
                 ),
                 input_schema={
@@ -192,7 +192,7 @@ class WorkspaceTools:
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "Document path relative to the workspace root.",
+                            "description": "Document path relative to the workspace root (PDF, DOCX, PPTX, XLSX, OpenDocument, EPUB, or HTML).",
                         },
                         "start_character": {
                             "type": "integer",
