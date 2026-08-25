@@ -122,14 +122,15 @@ class ModelClient:
                 store=False,
                 include=[_CARRIED_REASONING],
             )
-        except (OpenAIError, TypeError, ValueError) as unavailable:
+        except Exception as unavailable:
             # The SDK normally wraps transport and HTTP failures in
-            # ``OpenAIError``.  Request/response validation can instead raise
-            # ``TypeError`` or ``ValueError`` before there is an API error
-            # object (notably with a permissive OpenAI-compatible gateway).
-            # This boundary has the same recovery contract either way: callers
-            # receive a structured unavailable-model result, never a traceback
-            # that bypasses the probe report or improvement restore path.
+            # ``OpenAIError``, but compatible transports and SDK response
+            # hooks can also fail with ordinary exceptions.  This is the
+            # boundary between untrusted provider code and the run workflow:
+            # normalize every ordinary failure so probe can report it and an
+            # improvement can restore its original source.  Do not catch
+            # ``BaseException`` -- cancellation and process shutdown must
+            # still take effect immediately.
             raise ModelUnavailableError(self._failure(unavailable)) from unavailable
         try:
             if not answered.output:
@@ -138,7 +139,13 @@ class ModelClient:
                 )
             _LOG.debug("The model produced %s output item(s).", len(answered.output))
             return _reply_of(answered)
-        except (AttributeError, TypeError, ValueError) as malformed:
+        except ModelUnavailableError:
+            raise
+        except Exception as malformed:
+            # A gateway may expose a lazily decoded object whose attribute
+            # access, iteration, or serialization fails in a way the official
+            # SDK cannot classify.  It is still an unusable response, and must
+            # not bypass the clean model-unavailable recovery path.
             raise ModelUnavailableError(
                 f"The model at {self.endpoint} returned an unusable response: "
                 f"{malformed}"
