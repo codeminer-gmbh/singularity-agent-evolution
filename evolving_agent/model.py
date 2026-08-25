@@ -138,7 +138,11 @@ class ModelClient:
                 )
             _LOG.debug("The model produced %s output item(s).", len(answered.output))
             return _reply_of(answered)
-        except (AttributeError, TypeError, ValueError) as malformed:
+        except (AttributeError, TypeError, ValueError, RecursionError) as malformed:
+            # Provider output is untrusted.  In particular, json.dumps can
+            # raise RecursionError for a deeply nested compatible-gateway
+            # response; report it like any other unusable response instead of
+            # bypassing the probe/improvement recovery path.
             raise ModelUnavailableError(
                 f"The model at {self.endpoint} returned an unusable response: "
                 f"{malformed}"
@@ -178,7 +182,11 @@ def _reply_of(answered: Response) -> ModelReply:
         # effects in the workspace.
         try:
             json.dumps(dumped, allow_nan=False)
-        except (TypeError, ValueError) as invalid_output:
+        except (TypeError, ValueError, RecursionError) as invalid_output:
+            # Keep this helper safe for direct callers too.  ``reply`` turns
+            # the resulting ValueError into ModelUnavailableError, but a deep
+            # gateway-supplied tree must not escape as a raw RecursionError
+            # when this conversion is exercised independently.
             raise ValueError(
                 f"output item {position} is not JSON-safe: {invalid_output}"
             ) from invalid_output
