@@ -232,6 +232,18 @@ class ToolAgentSession:
                 }
                 for call in reply.tool_calls
             )
+        # A batched tool turn can consume the remaining time after entering
+        # the loop.  Report that condition accurately even when it happened
+        # on the final permitted exchange, rather than mislabelling it as only
+        # a step-limit stop.
+        if self._deadline.expired():
+            return SessionOutcome(
+                finished=False,
+                summary="",
+                steps=steps,
+                reason="the time budget ran out",
+                conversation=tuple(_recent(conversation)),
+            )
         return SessionOutcome(
             finished=False,
             summary="",
@@ -249,6 +261,16 @@ class ToolAgentSession:
         owes the orchestrator — and, in improvement mode, the restore that keeps
         a half-written tree out of the next cycle.
         """
+        # One Responses turn may contain several calls.  The deadline is
+        # checked before every call, rather than only before asking the model,
+        # because an earlier command in this same turn can consume the budget.
+        # In particular this prevents later file-writing calls from making
+        # changes after the run has expired.  Still return an output for the
+        # call: every function call in the carried provider turn needs its
+        # matching result before that history is valid again.
+        if self._deadline.expired():
+            _LOG.info("Step %s: skipped %s because the time budget expired", step, call.name)
+            return "[error] the time budget ran out before this tool call started"
         _LOG.info("Step %s: %s %s", step, call.name, _short(call.arguments))
         arguments = _arguments(call.arguments)
         if isinstance(arguments, str):
