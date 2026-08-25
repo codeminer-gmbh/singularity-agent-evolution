@@ -237,12 +237,23 @@ class ModelClient:
             )
         except OpenAIError as unreachable:
             raise ModelUnavailableError(self._failure(unreachable)) from unreachable
-        if not answered.output:
+        try:
+            if not answered.output:
+                raise ModelUnavailableError(
+                    f"The model at {self.endpoint} answered with nothing."
+                )
+            _LOG.debug("The model produced %s output item(s).", len(answered.output))
+            return _reply_of(answered)
+        except (AttributeError, TypeError, ValueError) as malformed:
+            # Compatible gateways occasionally return a successful HTTP response
+            # whose body does not actually follow the Responses output shape.
+            # Treat that external protocol fault like every other unusable model
+            # answer: probe mode must retain its stdout-only failure report, and
+            # improvement mode must still get a chance to restore its source.
             raise ModelUnavailableError(
-                f"The model at {self.endpoint} answered with nothing."
-            )
-        _LOG.debug("The model produced %s output item(s).", len(answered.output))
-        return _reply_of(answered)
+                f"The model at {self.endpoint} returned an unusable response: "
+                f"{malformed}"
+            ) from malformed
 
     def _failure(self, refused: OpenAIError) -> str:
         """Return what to report about an exchange the client could not complete.

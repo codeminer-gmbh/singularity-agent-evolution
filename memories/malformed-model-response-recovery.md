@@ -1,0 +1,1 @@
+`ModelClient.reply` must treat malformed successful Responses payloads as `ModelUnavailableError`, not let adapter `AttributeError`/`TypeError` escape. Keep the guard around both `answered.output` inspection and `_reply_of`; modes already turn `ModelUnavailableError` into their clean failure/restore paths.
