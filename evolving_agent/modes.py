@@ -119,6 +119,12 @@ def run_probe(settings: AgentSettings) -> RunReport:
         )
     except (ModelUnavailableError, McpError) as unreachable:
         return RunReport(succeeded=False, answer="", detail=str(unreachable))
+    except Exception as unexpected:
+        # A provider adapter can also fail outside its documented exception
+        # hierarchy (for example while decoding an unusual response).  Probe
+        # mode still owes stdout exclusively to an answer and stderr a useful
+        # report, not a traceback that bypasses the run contract.
+        return _unexpected_report("the probe session", unexpected)
     if outcome.finished and outcome.summary.strip():
         return RunReport(
             succeeded=True,
@@ -166,6 +172,12 @@ def _improve(
     except (ModelUnavailableError, McpError) as unavailable:
         _LOG.error("The improvement run could not proceed: %s", unavailable)
         return None, str(unavailable)
+    except Exception as unexpected:
+        # Keep validation and possible restoration in ``run_improvement`` in
+        # play even when an SDK or a custom tool adapter violates its public
+        # error contract after the model has edited files.
+        _LOG.exception("The improvement session failed unexpectedly")
+        return None, _unexpected_detail("the improvement session", unexpected)
 
 
 def _session(
@@ -296,6 +308,15 @@ def _final_answer(
         return RunReport(
             succeeded=False, answer="", detail=f"{outcome.reason}; {unreachable}"
         )
+    except Exception as unexpected:
+        # The final exchange is deliberately outside the session loop, so it
+        # needs the same boundary itself rather than leaking a traceback.
+        report = _unexpected_report("the final answer exchange", unexpected)
+        return RunReport(
+            succeeded=False,
+            answer="",
+            detail=f"{outcome.reason}; {report.detail}",
+        )
     if not reply.text:
         # An empty artifact where a judgment was expected is worse than a run
         # that says it produced nothing, because only one of the two is legible.
@@ -309,6 +330,26 @@ def _final_answer(
         answer=reply.text,
         detail=f"answered after {outcome.steps} steps, because {outcome.reason}",
     )
+
+
+def _unexpected_report(where: str, unexpected: Exception) -> RunReport:
+    """Turn an unanticipated dependency failure into the normal run report.
+
+    ``Exception`` intentionally excludes process control exceptions such as
+    KeyboardInterrupt and SystemExit.  Those must retain their usual shutdown
+    semantics; ordinary failures must not make a probe write a traceback to
+    its answer channel or make an improvement skip successor validation.
+    """
+    _LOG.exception("Unexpected failure in %s", where)
+    return RunReport(
+        succeeded=False, answer="", detail=_unexpected_detail(where, unexpected)
+    )
+
+
+def _unexpected_detail(where: str, unexpected: Exception) -> str:
+    """Return a bounded, non-empty description for an unexpected failure."""
+    description = str(unexpected).strip() or type(unexpected).__name__
+    return f"{where} failed unexpectedly: {description[:1000]}"
 
 
 def _listing(workspace: Workspace) -> str:
