@@ -141,7 +141,9 @@ class Workspace:
         model-facing preview and must be finite, while correctness operations
         such as successor validation must inspect the complete source tree.
         Links, bytecode, and metadata use the same exclusion rules in both
-        views.
+        views. A directory that cannot be traversed is an inspection failure,
+        not an absent directory: silently omitting it could make validation
+        approve a successor whose build input was never checked.
         """
         root = self._root.resolve()
         if not root.is_dir():
@@ -286,8 +288,16 @@ class Workspace:
 
 
 def _contained_paths(root: Path) -> Iterator[Path]:
-    """Yield regular files below root without following symbolic links."""
-    for parent, directories, filenames in os.walk(root, followlinks=False):
+    """Yield regular files below root without following symbolic links.
+
+    ``os.walk`` otherwise treats a permission or I/O error as an empty
+    directory. That is suitable for a best-effort search, but never for copying
+    source or deciding a complete successor is valid, so its error callback is
+    made fail-closed here.
+    """
+    for parent, directories, filenames in os.walk(
+        root, followlinks=False, onerror=_walk_error
+    ):
         base = Path(parent)
         directories[:] = sorted(
             name for name in directories if not (base / name).is_symlink()
@@ -300,6 +310,12 @@ def _contained_paths(root: Path) -> Iterator[Path]:
                 raise WorkspaceError(f"{path!s} could not be inspected: {unreadable}") from unreadable
             if stat.S_ISREG(mode):
                 yield path
+
+
+def _walk_error(error: OSError) -> None:
+    """Turn an ``os.walk`` traversal failure into a workspace failure."""
+    location = error.filename or "a workspace directory"
+    raise WorkspaceError(f"{location} could not be traversed: {error}") from error
 
 
 def _is_skipped(relative: Path) -> bool:
@@ -322,21 +338,20 @@ def _refuse_symlink_components(root: Path, wanted: PurePosixPath) -> None:
 def _replace_text_atomically(path: Path, content: bytes) -> int:
     """Replace one file with complete UTF-8 bytes, never a partial write.
 
-    The temporary file is created beside its destination so ``os.replace`` is
-    an atomic same-filesystem operation.  A failed write leaves the prior file
-    intact and removes the temporary file before reporting the original error.
+    The temporary file is created beside its destination, rather than in the
+    system temporary directory, because :func:`os.replace` is atomic only when
+    both names are on the same filesystem.
     """
-    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    temporary = Path(temporary_name)
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        with os.fdopen(descriptor, "wb") as destination:
-            destination.write(content)
-            destination.flush()
-            os.fsync(destination.fileno())
+        with os.fdopen(descriptor, "wb") as target:
+            target.write(content)
+            target.flush()
+            os.fsync(target.fileno())
         os.replace(temporary, path)
     except BaseException:
         try:
-            temporary.unlink(missing_ok=True)
+            os.unlink(temporary)
         except OSError:
             pass
         raise
