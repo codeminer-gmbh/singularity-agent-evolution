@@ -20,6 +20,32 @@ def package(parts: dict[str, str | bytes]) -> bytes:
     return output.getvalue()
 
 
+def text_pdf(pages: list[str]) -> bytes:
+    """Create a small PDF without depending on a document-generation package."""
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    writer = PdfWriter()
+    font = DictionaryObject({
+        NameObject("/Type"): NameObject("/Font"),
+        NameObject("/Subtype"): NameObject("/Type1"),
+        NameObject("/BaseFont"): NameObject("/Helvetica"),
+    })
+    font_reference = writer._add_object(font)
+    for text in pages:
+        page = writer.add_blank_page(width=612, height=792)
+        page[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_reference})
+        })
+        escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        stream = DecodedStreamObject()
+        stream.set_data(f"BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET".encode("latin-1"))
+        page[NameObject("/Contents")] = writer._add_object(stream)
+    output = io.BytesIO()
+    writer.write(output)
+    return output.getvalue()
+
+
 class DocumentExtractionTests(unittest.TestCase):
     def test_docx_preserves_paragraphs_and_headers(self) -> None:
         data = package({
@@ -82,9 +108,23 @@ class DocumentExtractionTests(unittest.TestCase):
         self.assertIn("Hello & goodbye", text)
         self.assertNotIn("secret", text)
 
-    def test_rejects_unsupported_and_invalid_packages(self) -> None:
+    def test_pdf_extracts_text_with_page_boundaries(self) -> None:
+        text = extract_document(text_pdf(["First page", "Second page"]), "brief.pdf")
+        self.assertIn("[Page 1]\nFirst page", text)
+        self.assertIn("[Page 2]\nSecond page", text)
+        self.assertLess(text.index("First page"), text.index("Second page"))
+
+    def test_pdf_reports_blank_pages(self) -> None:
+        self.assertEqual(
+            "[Page 1]\n[no extractable text]",
+            extract_document(text_pdf([""]), "scan.pdf"),
+        )
+
+    def test_rejects_unsupported_and_invalid_documents(self) -> None:
         with self.assertRaisesRegex(DocumentError, "Unsupported"):
-            extract_document(b"text", "notes.pdf")
+            extract_document(b"text", "notes.txt")
+        with self.assertRaisesRegex(DocumentError, "Could not read PDF"):
+            extract_document(b"not a pdf", "notes.pdf")
         with self.assertRaisesRegex(DocumentError, "valid document ZIP"):
             extract_document(b"not a zip", "notes.docx")
 
@@ -117,8 +157,25 @@ class ReadDocumentToolTests(unittest.TestCase):
             root = Path(directory)
             (root / "bad.pdf").write_bytes(b"x")
             tools = WorkspaceTools(Workspace(root), CommandRunner(root))
-            with self.assertRaisesRegex(ToolFailureError, "Unsupported"):
+            with self.assertRaisesRegex(ToolFailureError, "Could not read PDF"):
                 tools.call("read_document", {"path": "bad.pdf"})
+
+    def test_document_extraction_is_cached_but_invalidated_after_change(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "sample.html"
+            path.write_text("first")
+            tools = WorkspaceTools(Workspace(root), CommandRunner(root))
+            first = tools.call("read_document", {"path": "sample.html"})
+            cache = tools._document_cache
+            self.assertIn("first", first)
+            tools.call("read_document", {"path": "sample.html"})
+            self.assertIs(cache, tools._document_cache)
+
+            path.write_text("second")
+            second = tools.call("read_document", {"path": "sample.html"})
+            self.assertIn("second", second)
+            self.assertIsNot(cache, tools._document_cache)
 
 
 if __name__ == "__main__":

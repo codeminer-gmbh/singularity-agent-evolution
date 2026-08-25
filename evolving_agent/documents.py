@@ -1,9 +1,8 @@
-"""Bounded, dependency-free text extraction from common document containers.
+"""Bounded text extraction from common documents and document containers.
 
-Office and ebook formats are ZIP packages around XML/HTML.  Parsing those packages
-here gives the model access to user-provided documents without requiring binaries or
-large third-party libraries in the runtime image.  Every archive dimension is bounded
-before decompression to make this safe for untrusted probe workspaces.
+Office and ebook formats are ZIP packages around XML/HTML and are parsed directly.
+PDF text is extracted with the pure-Python pypdf library. Inputs, archive expansion,
+PDF pages, decompression, and retained text are bounded for untrusted workspaces.
 """
 
 from __future__ import annotations
@@ -19,7 +18,9 @@ from xml.etree import ElementTree as ET
 _MAX_MEMBERS = 2_000
 _MAX_MEMBER_BYTES = 8_000_000
 _MAX_EXPANDED_BYTES = 32_000_000
-_SUPPORTED = ".docx, .pptx, .xlsx, .odt, .ods, .odp, .epub, .html, .htm"
+_MAX_PDF_PAGES = 2_000
+_MAX_EXTRACTED_CHARACTERS = 8_000_000
+_SUPPORTED = ".pdf, .docx, .pptx, .xlsx, .odt, .ods, .odp, .epub, .html, .htm"
 
 
 class DocumentError(Exception):
@@ -31,6 +32,8 @@ def extract_document(data: bytes, filename: str) -> str:
     suffix = PurePosixPath(filename.lower()).suffix
     if suffix in {".html", ".htm"}:
         return _html_text(data.decode("utf-8", errors="replace"))
+    if suffix == ".pdf":
+        return _pdf(data, filename)
     if suffix not in {".docx", ".pptx", ".xlsx", ".odt", ".ods", ".odp", ".epub"}:
         raise DocumentError(f"Unsupported document type {suffix or '(none)'}. Supported: {_SUPPORTED}.")
     members = _read_zip(data)
@@ -46,6 +49,51 @@ def extract_document(data: bytes, filename: str) -> str:
         return _epub(members)
     except (ET.ParseError, UnicodeError, ValueError) as malformed:
         raise DocumentError(f"{filename!r} contains malformed document markup: {malformed}") from malformed
+
+
+def _pdf(data: bytes, filename: str) -> str:
+    """Extract page-labelled PDF text without requiring an external binary."""
+    try:
+        import pypdf
+        import pypdf.filters
+
+        # pypdf already bounds Flate streams, but use our tighter document-wide
+        # policy so a small compressed stream cannot expand to its 75 MB default.
+        pypdf.filters.ZLIB_MAX_OUTPUT_LENGTH = min(
+            pypdf.filters.ZLIB_MAX_OUTPUT_LENGTH or _MAX_EXPANDED_BYTES,
+            _MAX_EXPANDED_BYTES,
+        )
+        reader = pypdf.PdfReader(io.BytesIO(data), strict=False)
+        if reader.is_encrypted:
+            raise DocumentError("Encrypted PDFs are not supported.")
+        page_count = len(reader.pages)
+        if page_count > _MAX_PDF_PAGES:
+            raise DocumentError(
+                f"PDF has too many pages ({page_count} > {_MAX_PDF_PAGES})."
+            )
+        sections: list[str] = []
+        retained = 0
+        for number, page in enumerate(reader.pages, 1):
+            text = _clean(page.extract_text() or "")
+            section = f"[Page {number}]\n{text or '[no extractable text]'}"
+            remaining = _MAX_EXTRACTED_CHARACTERS - retained
+            if len(section) > remaining:
+                if remaining:
+                    sections.append(section[:remaining])
+                sections.append("[PDF extraction truncated at the 8,000,000 character safety limit]")
+                break
+            sections.append(section)
+            retained += len(section) + 2
+        if not sections:
+            return "[PDF contains no pages]"
+        return "\n\n".join(sections)
+    except DocumentError:
+        raise
+    except Exception as malformed:
+        # Parsing libraries expose several format-specific exception types and
+        # malformed object access can also raise built-ins. Keep all such input
+        # failures recoverable at the tool boundary.
+        raise DocumentError(f"Could not read PDF {filename!r}: {malformed}") from malformed
 
 
 def page_text(text: str, *, start_character: int, max_characters: int) -> str:

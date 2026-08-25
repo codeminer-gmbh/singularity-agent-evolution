@@ -13,6 +13,7 @@ unhandled exception ends the run.
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import hashlib
 from typing import Any
 
 from evolving_agent.commands import CommandRunner
@@ -54,6 +55,10 @@ class WorkspaceTools:
         """
         self._workspace = workspace
         self._commands = commands
+        # Follow-up pages are the usual document access pattern. Retaining only
+        # the latest extraction avoids repeatedly parsing PDFs/Office packages
+        # without allowing an unbounded cache of potentially large documents.
+        self._document_cache: tuple[str, bytes, str] | None = None
 
     def definitions(self) -> tuple[ToolDefinition, ...]:
         """Return every tool this agent publishes, in a stable order."""
@@ -183,8 +188,8 @@ class WorkspaceTools:
             ToolDefinition(
                 name="read_document",
                 description=(
-                    "Extract readable text from a workspace document: DOCX, PPTX, XLSX, "
-                    "ODT/ODS/ODP, EPUB, or HTML. Use start_character to page through "
+                    "Extract readable text from a workspace document: PDF, DOCX, PPTX, "
+                    "XLSX, ODT/ODS/ODP, EPUB, or HTML. Use start_character to page through "
                     "long documents. Archive expansion is safely bounded."
                 ),
                 input_schema={
@@ -506,11 +511,14 @@ class WorkspaceTools:
         if maximum < 100:
             raise ToolFailureError("'max_characters' must be at least 100.")
         data = self._workspace.read_bytes(path, max_bytes=32_000_000)
-        return page_text(
-            extract_document(data, path),
-            start_character=start,
-            max_characters=maximum,
-        )
+        digest = hashlib.sha256(data).digest()
+        cached = self._document_cache
+        if cached is not None and cached[0] == path and cached[1] == digest:
+            text = cached[2]
+        else:
+            text = extract_document(data, path)
+            self._document_cache = (path, digest, text)
+        return page_text(text, start_character=start, max_characters=maximum)
 
     def _write_file(self, arguments: Mapping[str, Any]) -> str:
         """Write one whole file and report what was written."""
