@@ -43,6 +43,13 @@ part a model needs least.
 
 _OBSERVATION_LIMIT = 8_000
 _LOGGED_ARGUMENT_CHARACTERS = 200
+_MAX_ARGUMENT_CHARACTERS = 200_000
+"""Largest JSON tool argument payload accepted from one model response.
+
+A tool call may legitimately contain a source file, so this is deliberately far
+larger than a log line or an observation.  It still bounds parsing work from a
+malformed gateway response before ``json.loads`` allocates a large object.
+"""
 
 _TOOL_RESULT = "function_call_output"
 _EMPTY_REPLY_NUDGE = (
@@ -277,9 +284,19 @@ def _arguments(raw: str) -> dict[str, Any] | str:
     mistake it can correct, so it is told about it in the tool's own result
     rather than having the run end.
     """
+    if not isinstance(raw, str):
+        return "the arguments are not JSON text; send an object again"
+    if len(raw) > _MAX_ARGUMENT_CHARACTERS:
+        return (
+            "the arguments are too large to process; split the work into "
+            "smaller tool calls"
+        )
     try:
         parsed = json.loads(raw or "{}")
-    except ValueError as malformed:
+    except (ValueError, RecursionError) as malformed:
+        # A deeply nested JSON value raises RecursionError in CPython rather
+        # than JSONDecodeError.  It is still bad model input, not a reason to
+        # abandon a probe answer or an improvement restoration.
         return f"the arguments are not valid JSON ({malformed}); send them again"
     if not isinstance(parsed, dict):
         return "the arguments must be a JSON object; send them again"
