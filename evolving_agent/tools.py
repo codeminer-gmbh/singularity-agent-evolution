@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from evolving_agent.commands import CommandRunner
+from evolving_agent.web import WebFetchError, fetch_url
 from evolving_agent.workspace import Workspace, WorkspaceError
 
 _MAX_LISTING_CHARACTERS = 8_000
@@ -84,6 +85,31 @@ class WorkspaceTools:
                         },
                     },
                     "required": ["query"],
+                },
+            ),
+            ToolDefinition(
+                name="fetch_url",
+                description=(
+                    "Fetch an HTTP or HTTPS URL for research and return bounded readable "
+                    "text. HTML is converted to text and useful links are retained. "
+                    "Network access only works when the deployment grants it."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": "Absolute http:// or https:// URL to retrieve.",
+                        },
+                        "timeout_seconds": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 60,
+                            "description": "Per-request timeout; defaults to 20 seconds.",
+                            "default": 20,
+                        },
+                    },
+                    "required": ["url"],
                 },
             ),
             ToolDefinition(
@@ -228,6 +254,7 @@ class WorkspaceTools:
         handlers = {
             "list_files": self._list_files,
             "search_files": self._search_files,
+            "fetch_url": self._fetch_url,
             "read_file": self._read_file,
             "write_file": self._write_file,
             "edit_file": self._edit_file,
@@ -242,7 +269,7 @@ class WorkspaceTools:
             )
         try:
             return handler(arguments)
-        except WorkspaceError as refused:
+        except (WorkspaceError, WebFetchError) as refused:
             raise ToolFailureError(str(refused)) from refused
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
@@ -288,6 +315,14 @@ class WorkspaceTools:
         )
         lines.append(summary)
         return "\n".join(lines)
+
+    def _fetch_url(self, arguments: Mapping[str, Any]) -> str:
+        """Retrieve a bounded web resource when deployment networking permits it."""
+        timeout = _optional_positive_integer(arguments, "timeout_seconds", maximum=60)
+        return fetch_url(
+            _text_argument(arguments, "url"),
+            timeout_seconds=timeout if timeout is not None else 20,
+        )
 
     def _read_file(self, arguments: Mapping[str, Any]) -> str:
         """Return one file's text, optionally from a bounded line window."""
