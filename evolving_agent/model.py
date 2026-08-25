@@ -138,7 +138,11 @@ class ModelClient:
                 )
             _LOG.debug("The model produced %s output item(s).", len(answered.output))
             return _reply_of(answered)
-        except (AttributeError, TypeError, ValueError) as malformed:
+        except (AttributeError, TypeError, ValueError, RecursionError) as malformed:
+            # Deeply nested output can make model_dump or JSON validation raise
+            # RecursionError.  It is provider-controlled data, so treat it like
+            # every other malformed response rather than bypassing the normal
+            # probe/improvement recovery path.
             raise ModelUnavailableError(
                 f"The model at {self.endpoint} returned an unusable response: "
                 f"{malformed}"
@@ -178,7 +182,7 @@ def _reply_of(answered: Response) -> ModelReply:
         # effects in the workspace.
         try:
             json.dumps(dumped, allow_nan=False)
-        except (TypeError, ValueError) as invalid_output:
+        except (TypeError, ValueError, RecursionError) as invalid_output:
             raise ValueError(
                 f"output item {position} is not JSON-safe: {invalid_output}"
             ) from invalid_output

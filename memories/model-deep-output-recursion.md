@@ -1,0 +1,1 @@
+Responses-compatible gateways can supply deeply nested output. `json.dumps(..., allow_nan=False)` may raise `RecursionError` while validating carried provider output; convert it to the same `ValueError` as other non-JSON-safe output, and have `ModelClient.reply` wrap it as `ModelUnavailableError`. Otherwise malformed provider data bypasses the normal failed-run/rollback path.
