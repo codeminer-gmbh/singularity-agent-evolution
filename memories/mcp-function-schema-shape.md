@@ -1,0 +1,1 @@
+MCP publication validation must verify a function input schema has the object shape required by the OpenAI function-tools API, not merely that it can be JSON-serialized. A JSON-valid scalar/string schema otherwise reaches the model provider and can abort the entire session before the model can recover.

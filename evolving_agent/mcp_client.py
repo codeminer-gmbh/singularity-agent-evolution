@@ -97,18 +97,7 @@ class McpClient:
             if not isinstance(schema, Mapping):
                 raise McpError(f"Tool {name!r} has no object input schema.")
             copied_schema = dict(schema)
-            try:
-                # Function definitions cross a JSON API boundary.  Catch a
-                # non-JSON value now, close to the faulty MCP publication,
-                # instead of allowing model-client serialization to abort the
-                # run with an opaque error.  NaN and infinity are excluded
-                # because they are Python extensions, not JSON values.
-                json.dumps(copied_schema, allow_nan=False)
-            except (TypeError, ValueError) as invalid_schema:
-                raise McpError(
-                    f"Tool {name!r} has an input schema that is not JSON: "
-                    f"{invalid_schema}"
-                ) from invalid_schema
+            _validate_function_schema(name, copied_schema)
             names.add(name)
             # Keep an independent top-level mapping rather than retaining the
             # server response object.
@@ -222,3 +211,32 @@ def connect(root: Path, budget: Budget | None = None) -> McpClient:
 
     """
     return McpClient(build_server(root, budget))
+
+
+def _validate_function_schema(name: str, schema: Mapping[str, Any]) -> None:
+    """Reject a published schema the Responses function API cannot accept.
+
+    MCP calls an input schema a JSON Schema, whose most general form can
+    describe a scalar or even the boolean schemas ``true`` and ``false``.
+    Function calls, on the other hand, always supply a named-argument object.
+    Checking only JSON serializability let a malformed external MCP publisher
+    defer this mismatch until a provider rejected the first model request.
+    """
+    try:
+        # Function definitions cross a JSON API boundary.  NaN and infinity
+        # are Python extensions, not JSON values.
+        json.dumps(dict(schema), allow_nan=False)
+    except (TypeError, ValueError) as invalid_schema:
+        raise McpError(
+            f"Tool {name!r} has an input schema that is not JSON: {invalid_schema}"
+        ) from invalid_schema
+    if schema.get("type") != "object":
+        raise McpError(
+            f"Tool {name!r} has an input schema whose type must be 'object'."
+        )
+    properties = schema.get("properties", {})
+    if not isinstance(properties, Mapping):
+        raise McpError(f"Tool {name!r} has non-object schema properties.")
+    required = schema.get("required", [])
+    if not isinstance(required, list) or not all(isinstance(key, str) for key in required):
+        raise McpError(f"Tool {name!r} has a non-string schema required entry.")
