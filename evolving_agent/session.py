@@ -330,19 +330,41 @@ def _json_finite(value: Any) -> bool:
 
 
 def _recent(conversation: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Return the items carried into the next exchange.
+    """Return a bounded, protocol-valid history for the next exchange.
 
-    The tail is cut back to where a turn begins. A tool call and its result name
-    each other, so a tail that opens on either half of a pair opens on something
-    that refers to an item no longer there — which every provider rejects — and
-    the halves are dropped until what is left starts with a turn of its own.
+    Tool calls and their outputs name each other.  A simple count-based tail can
+    begin in the middle of a *parallel* tool turn: for example, it may retain a
+    reasoning item, the second call, and the output for a first call that was
+    just trimmed.  Looking only at the first item cannot spot that orphaned
+    output.  Retain function-call items only when both halves of their pair are
+    still present; ordinary reasoning and message items remain useful context.
     """
     if len(conversation) <= _HISTORY_LIMIT + 2:
         return [dict(item) for item in conversation]
+
     tail = list(conversation[-_HISTORY_LIMIT:])
-    while tail and tail[0].get("type") in _CONTINUES_A_TURN:
-        tail.pop(0)
-    return [dict(item) for item in (*conversation[:2], *tail)]
+    call_ids = {
+        item.get("call_id")
+        for item in tail
+        if item.get("type") == "function_call"
+        and isinstance(item.get("call_id"), str)
+    }
+    output_ids = {
+        item.get("call_id")
+        for item in tail
+        if item.get("type") == _TOOL_RESULT
+        and isinstance(item.get("call_id"), str)
+    }
+    complete_ids = call_ids & output_ids
+
+    def keep(item: Mapping[str, Any]) -> bool:
+        kind = item.get("type")
+        if kind not in _CONTINUES_A_TURN:
+            return True
+        identifier = item.get("call_id")
+        return isinstance(identifier, str) and identifier in complete_ids
+
+    return [dict(item) for item in (*conversation[:2], *(item for item in tail if keep(item)))]
 
 
 def _short(text: str) -> str:

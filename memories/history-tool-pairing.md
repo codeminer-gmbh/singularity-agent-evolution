@@ -1,0 +1,1 @@
+When trimming Responses history, function calls and `function_call_output` items must be matched across the entire retained tail. A count-based slice may cut into a parallel call turn and retain an orphaned output after a reasoning item. `session._recent` now keeps only call/output IDs for which both halves remain, while retaining ordinary context.
