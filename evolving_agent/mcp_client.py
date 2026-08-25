@@ -136,17 +136,31 @@ class McpClient:
         result = self._request(
             "tools/call", {"name": name, "arguments": dict(arguments)}
         )
+        # This is a protocol boundary even though the normal server is local.
+        # Do not turn malformed fields into a plausible (and possibly inverted)
+        # observation: in particular, bool("false") is True in Python.
         parts = result.get("content")
-        text = (
-            "\n".join(
-                str(part.get("text", ""))
-                for part in parts
-                if isinstance(part, dict) and part.get("type") == "text"
-            )
-            if isinstance(parts, list)
-            else ""
-        )
-        return ToolOutcome(text=text, is_error=bool(result.get("isError")))
+        if not isinstance(parts, list):
+            raise McpError("The tool server returned no content list for a tool call.")
+        error_flag = result.get("isError", False)
+        if not isinstance(error_flag, bool):
+            raise McpError("The tool server gave a non-boolean tool error flag.")
+        text_parts: list[str] = []
+        for position, part in enumerate(parts, start=1):
+            if not isinstance(part, Mapping):
+                raise McpError(f"Tool content item {position} is not an object.")
+            # MCP permits non-text content blocks. They have no faithful text
+            # representation here, so leave them out; malformed *text* blocks,
+            # however, must not be silently coerced with str().
+            kind = part.get("type")
+            if not isinstance(kind, str):
+                raise McpError(f"Tool content item {position} has no usable type.")
+            if kind == "text":
+                text = part.get("text")
+                if not isinstance(text, str):
+                    raise McpError(f"Tool text content item {position} has no text.")
+                text_parts.append(text)
+        return ToolOutcome(text="\n".join(text_parts), is_error=error_flag)
 
     def _request(self, method: str, params: Mapping[str, Any]) -> Mapping[str, Any]:
         """Send one request and return the result it was answered with.
@@ -167,15 +181,29 @@ class McpClient:
         )
         if not isinstance(answer, Mapping):
             raise McpError(f"The tool server's answer to {method!r} is not an object.")
-        failure = answer.get("error")
-        if isinstance(failure, Mapping):
+        if answer.get("jsonrpc") != _JSONRPC_VERSION:
+            raise McpError(f"The tool server's answer to {method!r} has no JSON-RPC version.")
+        response_id = answer.get("id")
+        # bool is an int subclass, so equality alone would accept ``true`` as
+        # the response to request 1 even though it is not that JSON-RPC ID.
+        if type(response_id) is not int or response_id != self._next_id:
+            raise McpError(f"The tool server's answer to {method!r} has the wrong request ID.")
+        has_failure = "error" in answer
+        has_result = "result" in answer
+        if has_failure:
+            failure = answer["error"]
+            if not isinstance(failure, Mapping):
+                raise McpError(f"The tool server's error for {method!r} is not an object.")
+            if has_result:
+                raise McpError(f"The tool server's answer to {method!r} has both result and error.")
+            message = failure.get("message")
             raise McpError(
-                f"The tool server refused {method!r}: {failure.get('message')}"
+                f"The tool server refused {method!r}: "
+                f"{message if isinstance(message, str) else 'an invalid error'}"
             )
-        result = answer.get("result")
-        if not isinstance(result, Mapping):
+        if not has_result or not isinstance(answer["result"], Mapping):
             raise McpError(f"The tool server's answer to {method!r} is not a result.")
-        return result
+        return answer["result"]
 
 
 def connect(root: Path, budget: Budget | None = None) -> McpClient:
