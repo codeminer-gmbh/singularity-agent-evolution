@@ -3,10 +3,10 @@
 The orchestrator packages whatever the workspace holds and builds it. Nothing
 between here and that build reads the tree for the model, so a syntax error
 costs a whole cycle and fails a smoke test nobody learns anything from. The
-checks below are the ones the tree will face later, applied while there is still
-budget to fix them: it holds what a container needs, and its Python parses. What
-the successor *does* is not judged here; that is what the experiment's tests and
-evaluators are for.
+checks below are the inexpensive, deterministic checks the tree will face
+later: it holds the build inputs, describes a start command, and its Python
+parses. What the successor *does* is not judged here; that is what the
+experiment's tests and evaluators are for.
 """
 
 import ast
@@ -51,8 +51,67 @@ def successor_problems(workspace: Workspace) -> tuple[str, ...]:
         for required in NONEMPTY_REQUIRED_FILES
         if present.get(required) == 0
     )
+    # A nonempty text file is not necessarily a Docker build recipe. Catch the
+    # two structural omissions that otherwise guarantee a failed build or a
+    # container that cannot start this agent with no arguments. This is not a
+    # replacement for docker build: Docker's full grammar deliberately remains
+    # the builder's responsibility.
+    if present.get("Dockerfile", 0) > 0:
+        problems.extend(_dockerfile_problems(workspace))
     problems.extend(_unparsable(workspace, path) for path in sorted(present))
     return tuple(problem for problem in problems if problem)
+
+
+def _dockerfile_problems(workspace: Workspace) -> tuple[str, ...]:
+    """Return basic Dockerfile omissions that make this image unusable.
+
+    Docker requires a ``FROM`` instruction. In addition, this program's
+    runtime contract starts the resulting image without arguments, so the
+    recipe must explicitly provide a ``CMD`` or ``ENTRYPOINT`` rather than
+    accidentally relying on an arbitrary base image default. Instructions are
+    identified only at the start of Dockerfile logical lines, avoiding a false
+    match for text such as ``RUN echo FROM``.
+    """
+    try:
+        with workspace.resolve("Dockerfile").open("rb") as handle:
+            source = handle.read(_MAX_SCANNED_BYTES + 1)
+    except (OSError, WorkspaceError) as unreadable:
+        return (f"Dockerfile could not be read: {unreadable}",)
+    if len(source) > _MAX_SCANNED_BYTES:
+        return (
+            f"Dockerfile is larger than {_MAX_SCANNED_BYTES} bytes and cannot be safely validated",
+        )
+    try:
+        text = source.decode("utf-8")
+    except UnicodeDecodeError as invalid:
+        return (f"Dockerfile is not UTF-8 text: {invalid}",)
+
+    instructions = _docker_instructions(text)
+    problems: list[str] = []
+    if "FROM" not in instructions:
+        problems.append("Dockerfile has no FROM instruction")
+    if not {"CMD", "ENTRYPOINT"}.intersection(instructions):
+        problems.append("Dockerfile has no CMD or ENTRYPOINT for a no-argument start")
+    return tuple(problems)
+
+
+def _docker_instructions(source: str) -> set[str]:
+    """Find instruction keywords at logical-line starts in ordinary Dockerfiles."""
+    found: set[str] = set()
+    continuing = False
+    for line in source.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not continuing:
+            keyword = stripped.split(None, 1)[0].upper()
+            found.add(keyword)
+        # Docker's default escape character is a backslash. Treating any
+        # trailing one as a continuation is conservative and, importantly,
+        # prevents a continuation line in a RUN instruction being mistaken for
+        # a new build instruction.
+        continuing = stripped.endswith("\\")
+    return found
 
 
 def _unparsable(workspace: Workspace, relative_path: str) -> str:
