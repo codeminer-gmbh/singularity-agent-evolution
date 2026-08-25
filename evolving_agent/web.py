@@ -13,10 +13,12 @@ import socket
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, quote_plus, urljoin, urlsplit
+from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-_MAX_DOWNLOAD_BYTES = 2_000_000
+from .documents import DocumentError, extract_document, page_text
+
+_MAX_DOWNLOAD_BYTES = 16_000_000
 _DEFAULT_CHARACTERS = 20_000
 _MAX_REDIRECTS = 5
 _USER_AGENT = "EvolvingAgent/1.0 (bounded text fetcher)"
@@ -30,6 +32,17 @@ _TEXT_TYPES = (
     "application/xml",
     "application/xhtml+xml",
 )
+_DOCUMENT_TYPES = {
+    "application/pdf": ".pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.oasis.opendocument.text": ".odt",
+    "application/vnd.oasis.opendocument.spreadsheet": ".ods",
+    "application/vnd.oasis.opendocument.presentation": ".odp",
+    "application/epub+zip": ".epub",
+}
+_DOCUMENT_SUFFIXES = frozenset(_DOCUMENT_TYPES.values())
 
 
 class WebFetchError(Exception):
@@ -156,28 +169,64 @@ def _is_textual(content_type: str) -> bool:
     )
 
 
+def _document_name(
+    content_type: str, final_url: str, data: bytes, content_disposition: str
+) -> str | None:
+    """Return a usable extraction filename for a recognized remote document."""
+    suffix = _DOCUMENT_TYPES.get(content_type)
+    # Signed download URLs commonly preserve a filename only in this header.
+    disposition_match = re.search(
+        r"filename\*?\s*=\s*(?:UTF-8''|\")?([^\";]+)",
+        content_disposition,
+        flags=re.IGNORECASE,
+    )
+    disposition_name = unquote(disposition_match.group(1)).lower() if disposition_match else ""
+    path_name = urlsplit(final_url).path.lower().rsplit("/", 1)[-1]
+    # Do not let a misleading .pdf URL override an authoritative text/HTML MIME type.
+    if not suffix and not _is_textual(content_type) and not _is_html(content_type, data):
+        candidates = (disposition_name, path_name)
+        suffix = next(
+            (
+                extension
+                for name in candidates
+                for extension in _DOCUMENT_SUFFIXES
+                if name.endswith(extension)
+            ),
+            None,
+        )
+    # Magic handles generic or incorrect MIME types on opaque download URLs.
+    if data.lstrip().startswith(b"%PDF-"):
+        suffix = ".pdf"
+    return f"remote{suffix}" if suffix else None
+
+
 def fetch_url(
     url: str,
     *,
     timeout_seconds: int = 20,
+    start_character: int = 1,
     max_characters: int = _DEFAULT_CHARACTERS,
 ) -> str:
-    """Fetch one HTTP(S) URL and return metadata plus readable bounded text."""
+    """Fetch one HTTP(S) URL and return a page of its readable text."""
     _validate_url(url)
     if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int):
         raise WebFetchError("timeout_seconds must be an integer")
     if not 1 <= timeout_seconds <= 60:
         raise WebFetchError("timeout_seconds must be between 1 and 60")
+    if isinstance(start_character, bool) or not isinstance(start_character, int):
+        raise WebFetchError("start_character must be an integer")
+    if start_character < 1:
+        raise WebFetchError("start_character must be at least 1")
     if isinstance(max_characters, bool) or not isinstance(max_characters, int):
         raise WebFetchError("max_characters must be an integer")
-    if not 1_000 <= max_characters <= 30_000:
-        raise WebFetchError("max_characters must be between 1000 and 30000")
+    if not 100 <= max_characters <= 30_000:
+        raise WebFetchError("max_characters must be between 100 and 30000")
 
     redirects = _Redirects()
     opener = build_opener(redirects)
     request = Request(
         url,
-        headers={"User-Agent": _USER_AGENT, "Accept": "text/html,text/plain,application/json,application/xml;q=0.9,*/*;q=0.2"},
+        headers={"User-Agent": _USER_AGENT, "Accept": "text/html,text/plain,application/json,application/pdf,application/xml;q=0.9,*/*;q=0.2"},
     )
     try:
         with opener.open(request, timeout=timeout_seconds) as response:
@@ -198,15 +247,24 @@ def fetch_url(
                 raise WebFetchError(
                     f"response exceeded the {_MAX_DOWNLOAD_BYTES}-byte download limit"
                 )
-            if not _is_textual(content_type) and not _is_html(content_type, data):
+            document_name = _document_name(
+                content_type,
+                final_url,
+                data,
+                response.headers.get("Content-Disposition", ""),
+            )
+            if not _is_textual(content_type) and not _is_html(content_type, data) and not document_name:
                 raise WebFetchError(
-                    f"response is not a text format (Content-Type: {content_type or 'unknown'})"
+                    f"response is not a text or readable document format "
+                    f"(Content-Type: {content_type or 'unknown'})"
                 )
-            charset = response.headers.get_content_charset() or "utf-8"
-            try:
-                decoded = data.decode(charset, errors="replace")
-            except LookupError:
-                decoded = data.decode("utf-8", errors="replace")
+            decoded = ""
+            if not document_name:
+                charset = response.headers.get_content_charset() or "utf-8"
+                try:
+                    decoded = data.decode(charset, errors="replace")
+                except LookupError:
+                    decoded = data.decode("utf-8", errors="replace")
     except WebFetchError:
         raise
     except HTTPError as exc:
@@ -216,7 +274,12 @@ def fetch_url(
         raise WebFetchError(f"could not fetch {url}: {reason}") from exc
 
     title = ""
-    if _is_html(content_type, data):
+    if document_name:
+        try:
+            body = extract_document(data, document_name)
+        except DocumentError as exc:
+            raise WebFetchError(f"could not extract remote document: {exc}") from exc
+    elif _is_html(content_type, data):
         parser = _ReadableHTML(final_url)
         try:
             parser.feed(decoded)
@@ -230,9 +293,12 @@ def fetch_url(
 
     if not body:
         body = "(The response contained no readable text.)"
-    truncated = len(body) > max_characters
-    if truncated:
-        body = body[:max_characters].rstrip() + "\n[content truncated]"
+    try:
+        body = page_text(
+            body, start_character=start_character, max_characters=max_characters
+        )
+    except DocumentError as exc:
+        raise WebFetchError(str(exc)) from exc
     metadata = [f"URL: {final_url}", f"Content-Type: {content_type or 'unknown'}"]
     if title:
         metadata.append(f"Title: {title[:500]}")

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import io
 import threading
 import unittest
+import zipfile
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
@@ -58,6 +60,30 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if self.path == "/download":
+            payload = io.BytesIO()
+            with zipfile.ZipFile(payload, "w") as archive:
+                archive.writestr(
+                    "word/document.xml",
+                    "<w:document xmlns:w='urn:w'><w:body><w:p><w:r>"
+                    "<w:t>Remote report text</w:t></w:r></w:p></w:body></w:document>",
+                )
+            body = payload.getvalue()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", "attachment; filename=report.docx")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/long":
+            body = ("A" * 150 + "SECOND-PAGE").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.send_error(404)
 
     def log_message(self, format: str, *args: object) -> None:
@@ -88,6 +114,19 @@ class FetchUrlTests(unittest.TestCase):
     def test_refuses_non_text_response(self) -> None:
         with self.assertRaisesRegex(WebFetchError, "not a text"):
             fetch_url(self.base + "/binary")
+
+    def test_extracts_remote_document_from_content_disposition(self) -> None:
+        result = fetch_url(self.base + "/download")
+        self.assertIn("Remote report text", result)
+        self.assertIn("Content-Type: application/octet-stream", result)
+
+    def test_pages_long_remote_text(self) -> None:
+        first = fetch_url(self.base + "/long", max_characters=100)
+        self.assertIn("[characters 1-100 of 161]", first)
+        self.assertIn("start_character=101", first)
+        second = fetch_url(self.base + "/long", start_character=101, max_characters=100)
+        self.assertIn("SECOND-PAGE", second)
+        self.assertNotIn("start_character=", second)
 
     def test_rejects_unsafe_or_malformed_inputs(self) -> None:
         for value in ("file:///etc/passwd", "http://user:pw@example.com", "http://x:bad"):

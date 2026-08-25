@@ -131,7 +131,8 @@ class WorkspaceTools:
                 name="fetch_url",
                 description=(
                     "Fetch an HTTP or HTTPS URL for research and return bounded readable "
-                    "text. HTML is converted to text and useful links are retained. "
+                    "text. HTML and common documents (PDF, Office, OpenDocument, EPUB) "
+                    "are extracted. Long resources can be paged with start_character. "
                     "Network access only works when the deployment grants it."
                 ),
                 input_schema={
@@ -147,6 +148,19 @@ class WorkspaceTools:
                             "maximum": 60,
                             "description": "Per-request timeout; defaults to 20 seconds.",
                             "default": 20,
+                        },
+                        "start_character": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "First 1-based extracted character; defaults to 1.",
+                            "default": 1,
+                        },
+                        "max_characters": {
+                            "type": "integer",
+                            "minimum": 100,
+                            "maximum": 30000,
+                            "description": "Characters to return; defaults to 20000.",
+                            "default": 20000,
                         },
                     },
                     "required": ["url"],
@@ -481,9 +495,17 @@ class WorkspaceTools:
     def _fetch_url(self, arguments: Mapping[str, Any]) -> str:
         """Retrieve a bounded web resource when deployment networking permits it."""
         timeout = _optional_positive_integer(arguments, "timeout_seconds", maximum=60)
+        start = _optional_positive_integer(arguments, "start_character") or 1
+        maximum = _optional_positive_integer(
+            arguments, "max_characters", maximum=30_000
+        ) or 20_000
+        if maximum < 100:
+            raise ToolFailureError("'max_characters' must be at least 100.")
         return fetch_url(
             _text_argument(arguments, "url"),
             timeout_seconds=timeout if timeout is not None else 20,
+            start_character=start,
+            max_characters=maximum,
         )
 
     def _read_file(self, arguments: Mapping[str, Any]) -> str:

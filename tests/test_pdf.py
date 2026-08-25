@@ -16,6 +16,10 @@ def _stream(payload: bytes, *, compressed: bool = False) -> bytes:
     return b"<< /Length " + str(len(encoded)).encode() + filter_name + b" >>\nstream\n" + encoded + b"\nendstream"
 
 
+def _pdf(*objects: bytes) -> bytes:
+    return b"%PDF-1.4\n" + b"".join(objects) + b"%%EOF"
+
+
 class PdfExtractionTests(unittest.TestCase):
     def test_literal_escapes_arrays_and_page_tree_order(self) -> None:
         # Physical object order is page 4 then page 3; Kids order is authoritative.
