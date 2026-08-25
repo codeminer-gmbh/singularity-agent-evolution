@@ -1,0 +1,1 @@
+`main.main` has a final `except Exception` around mode execution. It keeps probe stdout answer-only even when an unforeseen provider/tool/extension exception escapes, logs its traceback to stderr, and returns failure; do not broaden it to `BaseException`, so shutdown signals still work. Known configuration and workspace errors retain their distinct handling first.

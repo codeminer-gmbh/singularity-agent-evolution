@@ -1,7 +1,7 @@
 """The agent's entry point: the file its container runs.
 
-The container is started with no command and no arguments — everything about
-the run arrives in the environment — so this module's whole job is to read that
+The container is started with no command and no arguments — everything about the
+run arrives in the environment — so this module's whole job is to read that
 environment, run the mode it names, and turn what came back into the two things
 the orchestrator actually reads: what was printed on standard output, and the
 process's exit status.
@@ -89,6 +89,14 @@ def main(argv: Sequence[str]) -> int:
         return _MISCONFIGURED
     except WorkspaceError as unusable:
         _LOG.error("The workspace could not be used: %s", unusable)
+        return _FAILED
+    except Exception:
+        # A provider, tool adapter, or future extension can still fail outside
+        # the expected error classes.  Do not let that turn a probe's stdout
+        # into a Python traceback or make the orchestrator mistake a crash for
+        # an answer.  The traceback remains on stderr for diagnosis.  Deliberately
+        # do not catch BaseException: shutdown signals must still stop promptly.
+        _LOG.exception("The run ended unexpectedly")
         return _FAILED
     if report.answer:
         sys.stdout.write(f"{report.answer}\n")
