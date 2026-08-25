@@ -208,7 +208,11 @@ class Workspace:
         if not path.is_file():
             raise WorkspaceError(f"{relative_path!r} is not a file in the workspace.")
         try:
-            content = path.read_bytes()
+            # Read only one byte beyond the returned bound. ``read_bytes``
+            # would load an arbitrarily large file before truncating it,
+            # defeating the tool's memory-safety guarantee.
+            with path.open("rb") as source:
+                content = source.read(max_bytes + 1)
         except OSError as unreadable:
             raise WorkspaceError(
                 f"{relative_path!r} could not be read: {unreadable}"
@@ -235,6 +239,56 @@ class Workspace:
                 f"{relative_path!r} could not be written: {unwritable}"
             ) from unwritable
         return written
+
+    def replace_text(
+        self, relative_path: str, old_text: str, new_text: str, *, replace_all: bool = False
+    ) -> tuple[int, int]:
+        """Atomically replace exact text in a file.
+
+        By default the old text must occur exactly once.  This fail-closed
+        default prevents a stale or insufficiently specific model edit from
+        silently changing the wrong region; callers may explicitly request all
+        occurrences when repetition is intentional.
+
+        Returns:
+            A pair of ``(bytes_written, replacements_made)``.
+        """
+        if not old_text:
+            raise WorkspaceError("The text to replace must not be empty.")
+        path = self.resolve(relative_path)
+        if not path.is_file():
+            raise WorkspaceError(f"{relative_path!r} is not a file in the workspace.")
+        try:
+            original_bytes = path.read_bytes()
+            original = original_bytes.decode("utf-8")
+        except UnicodeDecodeError as nontext:
+            raise WorkspaceError(
+                f"{relative_path!r} is not UTF-8 text and cannot be edited this way."
+            ) from nontext
+        except OSError as unreadable:
+            raise WorkspaceError(
+                f"{relative_path!r} could not be read: {unreadable}"
+            ) from unreadable
+        occurrences = original.count(old_text)
+        if occurrences == 0:
+            raise WorkspaceError(
+                f"The requested old text was not found in {relative_path!r}; "
+                "read the current file and retry with an exact excerpt."
+            )
+        if not replace_all and occurrences != 1:
+            raise WorkspaceError(
+                f"The requested old text occurs {occurrences} times in {relative_path!r}. "
+                "Make it more specific, or set replace_all to true intentionally."
+            )
+        replacements = occurrences if replace_all else 1
+        changed = original.replace(old_text, new_text, -1 if replace_all else 1)
+        try:
+            written = _replace_text_atomically(path, changed.encode("utf-8"))
+        except OSError as unwritable:
+            raise WorkspaceError(
+                f"{relative_path!r} could not be edited: {unwritable}"
+            ) from unwritable
+        return written, replacements
 
     def delete(self, relative_path: str) -> None:
         """Remove one file or one directory tree from the workspace."""

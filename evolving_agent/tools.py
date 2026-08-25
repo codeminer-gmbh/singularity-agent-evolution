@@ -13,12 +13,15 @@ unhandled exception ends the run.
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from typing import Any
 
 from evolving_agent.commands import CommandRunner
 from evolving_agent.workspace import Workspace, WorkspaceError
 
 _MAX_LISTING_CHARACTERS = 8_000
+_MAX_SEARCH_FILE_BYTES = 1_000_000
+_MAX_SEARCH_RESULTS = 200
 
 
 class ToolFailureError(Exception):
@@ -76,6 +79,35 @@ class WorkspaceTools:
                 },
             ),
             ToolDefinition(
+                name="search_files",
+                description=(
+                    "Search workspace text files for a literal string and return "
+                    "matching path, line number, and line. Use path_pattern to "
+                    "limit files, for example '*.py' or 'src/*'."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Literal text to find."},
+                        "path_pattern": {
+                            "type": "string",
+                            "description": "Optional shell-style pattern for relative paths.",
+                        },
+                        "case_sensitive": {
+                            "type": "boolean",
+                            "description": "Defaults to true.",
+                        },
+                        "max_results": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 200,
+                            "description": "Maximum matches to return; defaults to 100.",
+                        },
+                    },
+                    "required": ["query"],
+                },
+            ),
+            ToolDefinition(
                 name="write_file",
                 description=(
                     "Write one file of the workspace, replacing it if it "
@@ -95,6 +127,27 @@ class WorkspaceTools:
                         },
                     },
                     "required": ["path", "content"],
+                },
+            ),
+            ToolDefinition(
+                name="edit_file",
+                description=(
+                    "Replace an exact text excerpt in an existing UTF-8 file atomically. "
+                    "By default the excerpt must occur exactly once, so stale or ambiguous "
+                    "edits fail safely. Prefer this over rewriting a whole existing file."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Workspace-relative path."},
+                        "old_text": {"type": "string", "description": "Exact non-empty text to replace."},
+                        "new_text": {"type": "string", "description": "Replacement text; may be empty."},
+                        "replace_all": {
+                            "type": "boolean",
+                            "description": "Replace every occurrence instead of requiring uniqueness.",
+                        },
+                    },
+                    "required": ["path", "old_text", "new_text"],
                 },
             ),
             ToolDefinition(
@@ -158,7 +211,9 @@ class WorkspaceTools:
         handlers = {
             "list_files": self._list_files,
             "read_file": self._read_file,
+            "search_files": self._search_files,
             "write_file": self._write_file,
+            "edit_file": self._edit_file,
             "delete_path": self._delete_path,
             "run_command": self._run_command,
         }
@@ -193,6 +248,38 @@ class WorkspaceTools:
         """Return one file's text."""
         return self._workspace.read_text(_text_argument(arguments, "path"))
 
+    def _search_files(self, arguments: Mapping[str, Any]) -> str:
+        """Find literal text across bounded workspace files."""
+        query = _text_argument(arguments, "query")
+        pattern = arguments.get("path_pattern", "*")
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise ToolFailureError("'path_pattern' must be a non-blank string when supplied.")
+        case_sensitive = _boolean_argument(arguments, "case_sensitive", default=True)
+        max_results = _bounded_integer_argument(
+            arguments, "max_results", default=100, maximum=_MAX_SEARCH_RESULTS
+        )
+        wanted = query if case_sensitive else query.casefold()
+        matches: list[str] = []
+        files_searched = 0
+        for entry in self._workspace.iter_entries():
+            if not fnmatchcase(entry.relative_path, pattern):
+                continue
+            files_searched += 1
+            text = self._workspace.read_text(
+                entry.relative_path, max_bytes=_MAX_SEARCH_FILE_BYTES
+            )
+            for line_number, line in enumerate(text.splitlines(), 1):
+                candidate = line if case_sensitive else line.casefold()
+                if wanted not in candidate:
+                    continue
+                displayed = line if len(line) <= 300 else f"{line[:300]}..."
+                matches.append(f"{entry.relative_path}:{line_number}: {displayed}")
+                if len(matches) == max_results:
+                    return "\n".join(matches) + f"\n... [stopped at {max_results} matches]"
+        if not matches:
+            return f"No matches in {files_searched} matching files."
+        return "\n".join(matches)
+
     def _write_file(self, arguments: Mapping[str, Any]) -> str:
         """Write one whole file and report what was written."""
         path = _text_argument(arguments, "path")
@@ -200,6 +287,18 @@ class WorkspaceTools:
             path, _text_argument(arguments, "content", allow_empty=True)
         )
         return f"Wrote {written} bytes to {path}."
+
+    def _edit_file(self, arguments: Mapping[str, Any]) -> str:
+        """Apply one exact, fail-closed replacement to an existing file."""
+        path = _text_argument(arguments, "path")
+        written, replacements = self._workspace.replace_text(
+            path,
+            _text_argument(arguments, "old_text"),
+            _text_argument(arguments, "new_text", allow_empty=True),
+            replace_all=_boolean_argument(arguments, "replace_all", default=False),
+        )
+        noun = "replacement" if replacements == 1 else "replacements"
+        return f"Edited {path}: {replacements} {noun}, {written} bytes written."
 
     def _delete_path(self, arguments: Mapping[str, Any]) -> str:
         """Remove one path and report that it is gone."""
@@ -254,6 +353,28 @@ def _text_argument(
         raise ToolFailureError(f"{name!r} is required and must be a string.")
     if not allow_empty and not value.strip():
         raise ToolFailureError(f"{name!r} must not be blank.")
+    return value
+
+
+def _boolean_argument(
+    arguments: Mapping[str, Any], name: str, *, default: bool
+) -> bool:
+    """Return an optional strict boolean (integers are not booleans here)."""
+    value = arguments.get(name, default)
+    if not isinstance(value, bool):
+        raise ToolFailureError(f"{name!r} must be true or false.")
+    return value
+
+
+def _bounded_integer_argument(
+    arguments: Mapping[str, Any], name: str, *, default: int, maximum: int
+) -> int:
+    """Return an optional positive integer no greater than a fixed bound."""
+    value = arguments.get(name, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ToolFailureError(f"{name!r} must be a whole number.")
+    if value < 1 or value > maximum:
+        raise ToolFailureError(f"{name!r} must be between 1 and {maximum}.")
     return value
 
 
