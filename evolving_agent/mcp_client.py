@@ -60,26 +60,46 @@ class McpClient:
     def list_tools(self) -> tuple[ToolDescription, ...]:
         """Return every tool the server publishes.
 
+        A malformed description is a broken tool boundary, not an absent tool:
+        silently dropping it or coercing its fields would make the advertised
+        and callable surfaces diverge.  In particular, validating the schema
+        here prevents an arbitrary response value from reaching the model
+        adapter, where it would otherwise cause an unrelated ``TypeError``.
+
         Returns:
             The published tools, in the order the server listed them.
 
         Raises:
-            McpError: If the server answers with something that is not a tool
-                list.
+            McpError: If the server answers with something that is not a valid
+                tool list.
 
         """
         published = self._request("tools/list", {}).get("tools")
         if not isinstance(published, list):
             raise McpError("The tool server published no tool list.")
-        return tuple(
-            ToolDescription(
-                name=str(tool.get("name", "")),
-                description=str(tool.get("description", "")),
-                input_schema=tool.get("inputSchema", {}),
+        descriptions: list[ToolDescription] = []
+        for position, tool in enumerate(published, start=1):
+            if not isinstance(tool, Mapping):
+                raise McpError(f"Tool {position} in the published list is not an object.")
+            name = tool.get("name")
+            description = tool.get("description")
+            schema = tool.get("inputSchema")
+            if not isinstance(name, str) or not name.strip():
+                raise McpError(f"Tool {position} has no usable name.")
+            if not isinstance(description, str):
+                raise McpError(f"Tool {name!r} has no text description.")
+            if not isinstance(schema, Mapping):
+                raise McpError(f"Tool {name!r} has no object input schema.")
+            # Keep an independent top-level mapping rather than retaining the
+            # server response object.
+            descriptions.append(
+                ToolDescription(
+                    name=name,
+                    description=description,
+                    input_schema=dict(schema),
+                )
             )
-            for tool in published
-            if isinstance(tool, dict)
-        )
+        return tuple(descriptions)
 
     def call(self, name: str, arguments: Mapping[str, Any]) -> ToolOutcome:
         """Call one tool and return what it produced.
@@ -128,13 +148,15 @@ class McpClient:
                 "params": dict(params),
             }
         )
-        failure = (answer or {}).get("error")
-        if isinstance(failure, dict):
+        if not isinstance(answer, Mapping):
+            raise McpError(f"The tool server's answer to {method!r} is not an object.")
+        failure = answer.get("error")
+        if isinstance(failure, Mapping):
             raise McpError(
                 f"The tool server refused {method!r}: {failure.get('message')}"
             )
-        result = (answer or {}).get("result")
-        if not isinstance(result, dict):
+        result = answer.get("result")
+        if not isinstance(result, Mapping):
             raise McpError(f"The tool server's answer to {method!r} is not a result.")
         return result
 
