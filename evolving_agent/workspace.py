@@ -161,16 +161,29 @@ class Workspace:
     def entries(self) -> tuple[FileEntry, ...]:
         """Return a bounded, sorted preview of regular files in the tree.
 
-        The limit protects the model context. Code that makes a correctness
-        decision must use :meth:`iter_entries` instead, so a file after this
-        preview cannot evade validation or change detection.
+        Prefer :meth:`entries_with_total` when presenting this result to a
+        person or model: a preview without its total can incorrectly imply it
+        contains the entire workspace. Code that makes a correctness decision
+        must use :meth:`iter_entries` instead, so a file after this preview
+        cannot evade validation or change detection.
+        """
+        entries, _ = self.entries_with_total()
+        return entries
+
+    def entries_with_total(self) -> tuple[tuple[FileEntry, ...], int]:
+        """Return the bounded preview together with the complete file count.
+
+        Walking past the preview limit is intentional.  The count lets callers
+        say that a listing is incomplete rather than silently hiding source
+        files from the model, while retaining the context bound on paths.
         """
         found: list[FileEntry] = []
+        total = 0
         for entry in self.iter_entries():
-            found.append(entry)
-            if len(found) == _MAX_LISTED_FILES:
-                break
-        return tuple(found)
+            total += 1
+            if len(found) < _MAX_LISTED_FILES:
+                found.append(entry)
+        return tuple(found), total
 
     def is_empty(self) -> bool:
         """Report whether the tree holds no file worth improving on."""

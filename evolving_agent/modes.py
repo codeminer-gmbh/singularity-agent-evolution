@@ -313,12 +313,15 @@ def _final_answer(
 
 def _listing(workspace: Workspace) -> str:
     """Return the workspace's files as the opening message shows them."""
-    entries = workspace.entries()
-    if not entries:
+    entries, total = workspace.entries_with_total()
+    if not total:
         return "(the workspace is empty)"
-    return "\n".join(
+    listing = "\n".join(
         f"  {entry.relative_path} ({entry.byte_size} bytes)" for entry in entries
     )
+    if len(entries) < total:
+        listing += f"\n  ... [showing {len(entries)} of {total} files; listing is bounded]"
+    return listing
 
 
 def _improvement_answer(outcome: SessionOutcome | None) -> str:

@@ -54,8 +54,8 @@ class WorkspaceTools:
             ToolDefinition(
                 name="list_files",
                 description=(
-                    "List every file in the workspace with its size in bytes. "
-                    "Takes no arguments."
+                    "List a bounded, sorted preview of workspace files with "
+                    "their sizes, and say if files were omitted. Takes no arguments."
                 ),
                 input_schema={"type": "object", "properties": {}, "required": []},
             ),
@@ -176,18 +176,34 @@ class WorkspaceTools:
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
         """Return the workspace's files, one per line, with their sizes."""
         del arguments
-        entries = self._workspace.entries()
-        if not entries:
+        entries, total = self._workspace.entries_with_total()
+        if not total:
             return "The workspace is empty."
-        listing = "\n".join(
-            f"{entry.relative_path} ({entry.byte_size} bytes)" for entry in entries
-        )
-        if len(listing) <= _MAX_LISTING_CHARACTERS:
+        # Keep complete lines: a partial path is neither useful nor a valid
+        # filename for a follow-up read.  Account for the omission notice
+        # while selecting lines so the returned tool result stays bounded.
+        lines: list[str] = []
+        used = 0
+        for entry in entries:
+            line = f"{entry.relative_path} ({entry.byte_size} bytes)"
+            extra = len(line) + (1 if lines else 0)
+            if used + extra > _MAX_LISTING_CHARACTERS:
+                break
+            lines.append(line)
+            used += extra
+        shown = len(lines)
+        listing = "\n".join(lines)
+        if shown == total:
             return listing
-        return (
-            f"{listing[:_MAX_LISTING_CHARACTERS]}\n"
-            f"... [truncated at {_MAX_LISTING_CHARACTERS} characters]"
-        )
+        # A count can make the notice longer than the spare character left by
+        # the final filename. Remove whole lines until the notice fits too.
+        while lines:
+            notice = f"... [showing {len(lines)} of {total} files; listing is bounded]"
+            listing = "\n".join(lines)
+            if len(listing) + 1 + len(notice) <= _MAX_LISTING_CHARACTERS:
+                return f"{listing}\n{notice}"
+            lines.pop()
+        return f"... [showing 0 of {total} files; listing is bounded]"
 
     def _read_file(self, arguments: Mapping[str, Any]) -> str:
         """Return one file's text."""

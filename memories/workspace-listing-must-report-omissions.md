@@ -1,0 +1,1 @@
+`Workspace.entries()` is intentionally a 500-file preview. Presentations should use `entries_with_total()` so a model is told when source files are omitted. The list_files tool also maintains its 8000-character bound using whole lines and reports both shown and total counts; do not reintroduce partial-path truncation.
