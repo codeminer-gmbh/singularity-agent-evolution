@@ -12,6 +12,8 @@ in error, carrying the sentence the server wrote, which is exactly what the
 model needs in order to try something else.
 """
 
+import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +23,8 @@ from evolving_agent.commands import Budget
 from evolving_agent.mcp_server import WorkspaceMcpServer, build_server
 
 _JSONRPC_VERSION = "2.0"
+_TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+"""Names accepted by both MCP and OpenAI function-tool definitions."""
 
 
 class McpError(Exception):
@@ -78,18 +82,36 @@ class McpClient:
         if not isinstance(published, list):
             raise McpError("The tool server published no tool list.")
         descriptions: list[ToolDescription] = []
+        names: set[str] = set()
         for position, tool in enumerate(published, start=1):
             if not isinstance(tool, Mapping):
                 raise McpError(f"Tool {position} in the published list is not an object.")
             name = tool.get("name")
             description = tool.get("description")
             schema = tool.get("inputSchema")
-            if not isinstance(name, str) or not name.strip():
-                raise McpError(f"Tool {position} has no usable name.")
+            if not isinstance(name, str) or not _TOOL_NAME.fullmatch(name):
+                raise McpError(
+                    f"Tool {position} has an unusable name; names must contain only "
+                    "letters, digits, underscores, or hyphens and be at most 64 characters."
+                )
+            if name in names:
+                raise McpError(f"The tool server published {name!r} more than once.")
             if not isinstance(description, str):
                 raise McpError(f"Tool {name!r} has no text description.")
             if not isinstance(schema, Mapping):
                 raise McpError(f"Tool {name!r} has no object input schema.")
+            try:
+                # The Responses API serializes these definitions later. Check
+                # now so a malformed/custom server is reported at the tool
+                # boundary rather than failing a model exchange without a
+                # recovery path.
+                json.dumps(schema, allow_nan=False)
+            except (TypeError, ValueError) as invalid_schema:
+                raise McpError(
+                    f"Tool {name!r} has an input schema that is not JSON-serializable: "
+                    f"{invalid_schema}"
+                ) from invalid_schema
+            names.add(name)
             # Keep an independent top-level mapping rather than retaining the
             # server response object.
             descriptions.append(

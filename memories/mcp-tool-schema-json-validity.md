@@ -1,0 +1,1 @@
+Tool schemas sent to the Responses API must be valid strict JSON, not merely values accepted by Python's default `json.dumps`: reject `NaN`, `Infinity`, and `-Infinity` with `allow_nan=False` at the MCP client boundary. This keeps malformed custom-server publications inside normal `McpError` recovery.
