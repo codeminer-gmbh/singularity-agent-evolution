@@ -51,6 +51,15 @@ larger than a log line or an observation.  It still bounds parsing work from a
 malformed gateway response before ``json.loads`` allocates a large object.
 """
 
+_MAX_TOOL_CALLS_PER_TURN = 14
+"""Calls executed from one response, bounded to fit one complete history turn.
+
+Each call consumes a model-output item and a result item.  Fourteen pairs,
+the opening items, and a normal reasoning item fit in the bounded conversation.
+The cap also prevents one response from causing unbounded workspace side
+effects; surplus calls receive error results instead.
+"""
+
 _TOOL_RESULT = "function_call_output"
 _EMPTY_REPLY_NUDGE = (
     "Your previous response contained neither an answer nor a tool call. "
@@ -228,9 +237,9 @@ class ToolAgentSession:
                 {
                     "type": _TOOL_RESULT,
                     "call_id": call.identifier,
-                    "output": self._observe(steps, call),
+                    "output": self._observe(steps, call, call_number),
                 }
-                for call in reply.tool_calls
+                for call_number, call in enumerate(reply.tool_calls, start=1)
             )
         return SessionOutcome(
             finished=False,
@@ -240,7 +249,7 @@ class ToolAgentSession:
             conversation=tuple(_recent(conversation)),
         )
 
-    def _observe(self, step: int, call: ToolCall) -> str:
+    def _observe(self, step: int, call: ToolCall, call_number: int = 1) -> str:
         """Take one step and return what the model is told about it.
 
         Every way a step can go wrong is a sentence the model reads and can act
@@ -250,6 +259,19 @@ class ToolAgentSession:
         a half-written tree out of the next cycle.
         """
         _LOG.info("Step %s: %s %s", step, call.name, _short(call.arguments))
+        # A provider may put many calls in one response.  They are all given a
+        # result so the next Responses request remains protocol-valid, but do
+        # not let one exchange turn into unbounded side effects.
+        if call_number > _MAX_TOOL_CALLS_PER_TURN:
+            return (
+                "[error] this response requested too many tool calls; "
+                f"only the first {_MAX_TOOL_CALLS_PER_TURN} were considered"
+            )
+        # The deadline is also checked between calls.  A slow first command
+        # must not leave later file or command calls free to mutate the
+        # workspace after the run has exhausted its wall-clock budget.
+        if self._deadline.expired():
+            return "[error] the run time budget expired before this tool call ran"
         arguments = _arguments(call.arguments)
         if isinstance(arguments, str):
             return f"[error] {arguments}"
@@ -316,6 +338,12 @@ def _recent(conversation: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     tail = list(conversation[-_HISTORY_LIMIT:])
     while tail and tail[0].get("type") in _CONTINUES_A_TURN:
         tail.pop(0)
+    if not tail:
+        # A single unusually large tool turn is preferable to a syntactically
+        # invalid history that drops every call/result pair from it.  Keep it
+        # intact so the model can consume the error results and recover on its
+        # next turn; normal turns remain subject to the history bound.
+        return [dict(item) for item in conversation]
     return [dict(item) for item in (*conversation[:2], *tail)]
 
 
