@@ -15,6 +15,7 @@ from, so the cycle carries an honest "no improvement" rather than a candidate
 that cannot be built.
 """
 
+import hashlib
 import logging
 import tempfile
 from dataclasses import dataclass
@@ -81,9 +82,12 @@ def run_improvement(settings: AgentSettings) -> RunReport:
         else:
             backup = _backup_workspace(workspace, Path(temporary))
         started_from = workspace.digest()
+        rules_fingerprint = _rules_fingerprint(workspace)
         try:
             outcome, refusal = _improve(settings, workspace)
             problems = successor_problems(workspace)
+            if _rules_fingerprint(workspace) != rules_fingerprint:
+                problems = (*problems, "RULES.md was changed; immutable rules must be preserved exactly")
             if problems:
                 return _restored(
                     settings,
@@ -123,6 +127,23 @@ def run_improvement(settings: AgentSettings) -> RunReport:
                 backup=backup,
                 refusal=None,
             )
+
+
+def _rules_fingerprint(workspace: Workspace) -> str | None:
+    """Return a content fingerprint for the immutable rule document.
+
+    The general successor validator can ensure that ``RULES.md`` is present,
+    but only an improvement transaction knows the version it started with.
+    Compare raw bytes (rather than decoded text) so an edit cannot be hidden by
+    encoding normalization.  A missing or unreadable document is represented
+    by ``None`` and therefore also fails if it differs from the starting tree.
+    """
+    try:
+        with workspace.resolve("RULES.md").open("rb") as handle:
+            return hashlib.file_digest(handle, "sha256").hexdigest()
+    except (OSError, WorkspaceError) as unreadable:
+        _LOG.warning("Could not fingerprint RULES.md: %s", unreadable)
+        return None
 
 
 def _backup_workspace(workspace: Workspace, temporary: Path) -> Workspace:

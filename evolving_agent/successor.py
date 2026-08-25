@@ -13,14 +13,15 @@ import ast
 
 from evolving_agent.workspace import Workspace, WorkspaceError
 
-REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py", "requirements.txt")
-"""Build and runtime inputs that every iteration must retain at its root."""
+REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py", "requirements.txt", "RULES.md")
+"""Build/runtime inputs and the immutable rule document retained at the root."""
 
-NONEMPTY_REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py")
-"""Required files that cannot be empty and still describe a runnable image.
+NONEMPTY_REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py", "RULES.md")
+"""Required files that cannot be empty and still describe a usable successor.
 
 An empty requirements file is valid to pip: a future dependency-free successor
 must be allowed to build, provided it retains the file that Docker copies.
+``RULES.md`` is nonempty because deleting its rules is not preserving them.
 """
 
 _MAX_SCANNED_BYTES = 1_000_000
@@ -175,5 +176,5 @@ def _unparsable(workspace: Workspace, relative_path: str) -> str:
     try:
         ast.parse(source, filename=relative_path)
     except (SyntaxError, ValueError) as broken:
-        return f"{relative_path} does not parse: {broken}"
+        return f"{relative_path} does not parse as Python: {broken}"
     return ""

@@ -1,0 +1,1 @@
+`RULES.md` is immutable, so successor validation requires a nonempty root copy and improvement transactions fingerprint its raw bytes before model edits. A changed, deleted, or unreadable rule document makes validation fail and triggers the existing backup/source restoration path; compare bytes, not decoded text, to avoid normalization hiding edits.
