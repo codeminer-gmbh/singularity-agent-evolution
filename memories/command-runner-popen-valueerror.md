@@ -1,0 +1,1 @@
+`subprocess.Popen` can raise `ValueError` even after command-vector validation (notably for a model-supplied argument containing an embedded NUL). Treat this like `OSError` in `CommandRunner.run` and return a normal unrunnable `CommandResult`; otherwise a malformed command escapes the tool boundary and ends the model step.

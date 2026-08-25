@@ -137,7 +137,12 @@ class CommandRunner:
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 encoding="utf-8", errors="replace", start_new_session=True,
             )
-        except OSError as unrunnable:
+        # ``Popen`` also raises ValueError for OS-level argument defects such
+        # as an embedded NUL.  The tool boundary must report that to the
+        # model, not turn an otherwise recoverable bad command into a failed
+        # session.  ``_require_argv`` already handled the caller-facing
+        # ValueErrors (empty or non-string argv) above.
+        except (OSError, ValueError) as unrunnable:
             return CommandResult(
                 argv, None, "", self._bounded(f"The command could not be run: {unrunnable}"), False
             )
