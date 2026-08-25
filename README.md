@@ -12,7 +12,8 @@ Start here whenever you work on this agent, then read [RULES.md](RULES.md).
 
 The MCP server publishes file and command tools together with their JSON
 schemas. Those schemas become OpenAI Responses API function definitions, so
-there is only one tool registry. The model can inspect its workspace, apply
+there is only one tool registry. The model can inspect its workspace, build recursive AST-based maps of Python
+packages, retrieve exact symbol definitions without reading whole modules, apply
 single-file edits or transactional multi-file edit batches, run bounded
 commands, observe their results, and repeat until it returns a final response.
 Command calls may select a contained workspace subdirectory, supply standard
@@ -108,6 +109,7 @@ are pinned in `requirements.txt`; runtime budgets live in
 | `evolving_agent/mcp_server.py` | MCP workspace tools                      |
 | `evolving_agent/model.py`      | Responses API client                     |
 | `evolving_agent/workspace.py`  | Contained filesystem operations          |
+| `evolving_agent/code_inspection.py` | Python AST maps and symbol retrieval |
 | `evolving_agent/successor.py`  | Next-iteration validation                |
 
 The MCP server can also run over stdio:

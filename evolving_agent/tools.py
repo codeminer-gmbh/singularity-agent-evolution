@@ -15,6 +15,15 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from evolving_agent.code_inspection import (
+    CodeInspectionError,
+    definition as python_definition,
+    is_python_path,
+    outline as python_outline,
+    parse_python,
+    tree_limits,
+    tree_outline,
+)
 from evolving_agent.commands import CommandRunner
 from evolving_agent.documents import DocumentError, extract_document, page_text
 from evolving_agent.patches import PatchError, prepare_unified_diff
@@ -175,6 +184,29 @@ class WorkspaceTools:
                             "minimum": 1,
                             "maximum": 2000,
                             "description": "Number of lines to return; use with start_line.",
+                        },
+                    },
+                    "required": ["path"],
+                },
+            ),
+            ToolDefinition(
+                name="inspect_python",
+                description=(
+                    "Map Python source structurally using the AST. For a file, returns "
+                    "classes, functions, signatures, doc summaries, and exact line ranges; "
+                    "supply a dotted symbol such as 'Session.run' to retrieve its source. "
+                    "For a directory, returns a bounded map of all Python files beneath it."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Python file or directory relative to the workspace root.",
+                        },
+                        "symbol": {
+                            "type": "string",
+                            "description": "Optional dotted class/function name; valid only for a file.",
                         },
                     },
                     "required": ["path"],
@@ -398,6 +430,7 @@ class WorkspaceTools:
             "web_search": self._web_search,
             "fetch_url": self._fetch_url,
             "read_file": self._read_file,
+            "inspect_python": self._inspect_python,
             "read_document": self._read_document,
             "write_file": self._write_file,
             "edit_file": self._edit_file,
@@ -414,7 +447,13 @@ class WorkspaceTools:
             )
         try:
             return handler(arguments)
-        except (WorkspaceError, WebFetchError, DocumentError, PatchError) as refused:
+        except (
+            WorkspaceError,
+            WebFetchError,
+            DocumentError,
+            PatchError,
+            CodeInspectionError,
+        ) as refused:
             raise ToolFailureError(str(refused)) from refused
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
@@ -495,6 +534,51 @@ class WorkspaceTools:
         return self._workspace.read_text(
             _text_argument(arguments, "path"), start_line=start, line_count=count
         )
+
+    def _inspect_python(self, arguments: Mapping[str, Any]) -> str:
+        """Map a Python file/tree or retrieve one exact AST definition."""
+        path = _text_argument(arguments, "path")
+        symbol = _optional_text_argument(arguments, "symbol")
+        target = self._workspace.resolve(path)
+        if target.is_file():
+            if not is_python_path(path):
+                raise ToolFailureError(f"{path!r} is not a .py or .pyi source file.")
+            source = parse_python(
+                path, self._workspace.read_bytes(path, max_bytes=2_000_000)
+            )
+            return python_definition(source, symbol) if symbol else python_outline(source)
+        if not target.is_dir():
+            raise ToolFailureError(f"{path!r} is not a file or directory in the workspace.")
+        if symbol is not None:
+            raise ToolFailureError("'symbol' can only be used when 'path' is one Python file.")
+
+        maximum_files, maximum_bytes = tree_limits()
+        sources = []
+        parse_errors: list[str] = []
+        omitted = 0
+        inspected_count = 0
+        total_bytes = 0
+        # iter_entries is intentionally complete rather than the model-facing,
+        # preview-bounded entries(): a deep file must remain discoverable.
+        for entry in self._workspace.iter_entries():
+            if not is_python_path(entry.relative_path):
+                continue
+            candidate = self._workspace.resolve(entry.relative_path)
+            if not candidate.is_relative_to(target):
+                continue
+            if inspected_count >= maximum_files or total_bytes + entry.byte_size > maximum_bytes:
+                omitted += 1
+                continue
+            inspected_count += 1
+            total_bytes += entry.byte_size
+            try:
+                data = self._workspace.read_bytes(entry.relative_path, max_bytes=2_000_000)
+                sources.append(parse_python(entry.relative_path, data))
+            except (WorkspaceError, CodeInspectionError) as error:
+                # One generated or temporarily broken source file should not
+                # make an otherwise useful repository map unavailable.
+                parse_errors.append(str(error))
+        return tree_outline(sources, omitted=omitted, errors=parse_errors)
 
     def _read_document(self, arguments: Mapping[str, Any]) -> str:
         """Extract and page text from a bounded binary document package."""
