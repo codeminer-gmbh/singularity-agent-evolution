@@ -1,0 +1,1 @@
+`ToolAgentSession._observe` treats arbitrary `Exception` from a tool adapter (including a malformed returned outcome) as a bounded error observation, not a fatal session error. Keep `BaseException` outside that recovery path so shutdown and interrupts still propagate; this lets the model retry and lets improvement-mode restoration run.

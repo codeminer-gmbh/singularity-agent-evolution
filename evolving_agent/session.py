@@ -248,11 +248,26 @@ class ToolAgentSession:
             return f"[error] {arguments}"
         try:
             outcome = self._tools.call(call.name, arguments)
+            # ``Tools`` promises a ToolOutcome, but keep a faulty tool adapter
+            # from terminating the entire model session.  The model can often
+            # retry with different arguments or choose another tool, whereas a
+            # traceback here loses both that opportunity and an improvement
+            # run's normal validation/restore path.
+            text = outcome.text[:_OBSERVATION_LIMIT] or "(no output)"
+            return f"[error] {text}" if outcome.is_error else text
         except McpError as broken:
             _LOG.warning("Step %s: the tool boundary failed: %s", step, broken)
             return f"[error] {broken}"
-        text = outcome.text[:_OBSERVATION_LIMIT] or "(no output)"
-        return f"[error] {text}" if outcome.is_error else text
+        except Exception as unexpected:
+            # Do not catch BaseException: interruption and process shutdown
+            # must still have their usual meaning.  This is a last-resort
+            # boundary around third-party/custom tool implementations.
+            description = str(unexpected) or type(unexpected).__name__
+            _LOG.exception("Step %s: tool %s failed unexpectedly", step, call.name)
+            return (
+                "[error] the tool call failed unexpectedly "
+                f"({description[:_OBSERVATION_LIMIT]}); try another approach"
+            )
 
 
 def _arguments(raw: str) -> dict[str, Any] | str:
