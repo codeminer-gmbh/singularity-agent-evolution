@@ -23,6 +23,9 @@ from evolving_agent.workspace import ExactTextEdit, Workspace, WorkspaceError
 
 _MAX_LISTING_CHARACTERS = 8_000
 _MAX_BATCH_EDITS = 50
+_MAX_COMMAND_STDIN_CHARACTERS = 250_000
+_MAX_COMMAND_ENVIRONMENT_VARIABLES = 100
+_MAX_COMMAND_ENVIRONMENT_CHARACTERS = 64_000
 
 
 class ToolFailureError(Exception):
@@ -336,8 +339,10 @@ class WorkspaceTools:
                     "Run one command in the workspace and return its exit "
                     "code and output. There is no shell: give the program and "
                     'its arguments as a list, e.g. ["python", "-m", '
-                    '"unittest", "discover"]. The container has no network '
-                    "unless the deployment granted one."
+                    '"unittest", "discover"]. Optional cwd is workspace-relative; '
+                    "stdin supplies text input, and environment overlays selected "
+                    "variables without discarding the inherited environment. The "
+                    "container has no network unless the deployment granted one."
                 ),
                 input_schema={
                     "type": "object",
@@ -352,6 +357,19 @@ class WorkspaceTools:
                             "description": (
                                 "How long the command may run before it is stopped."
                             ),
+                        },
+                        "cwd": {
+                            "type": "string",
+                            "description": "Working directory relative to the workspace.",
+                        },
+                        "stdin": {
+                            "type": "string",
+                            "description": "Text to provide on standard input.",
+                        },
+                        "environment": {
+                            "type": "object",
+                            "additionalProperties": {"type": "string"},
+                            "description": "Environment variables to overlay for this command.",
                         },
                     },
                     "required": ["command"],
@@ -606,9 +624,23 @@ class WorkspaceTools:
 
         """
         command = _command_argument(arguments)
+        cwd_name = _optional_text_argument(arguments, "cwd")
+        stdin_text = _optional_text_argument(arguments, "stdin", allow_empty=True)
+        environment = _command_environment_argument(arguments)
+        if stdin_text is not None and len(stdin_text) > _MAX_COMMAND_STDIN_CHARACTERS:
+            raise ToolFailureError(
+                f"'stdin' may contain at most {_MAX_COMMAND_STDIN_CHARACTERS} characters."
+            )
+        cwd = self._workspace.resolve(cwd_name or ".")
+        if not cwd.is_dir():
+            raise ToolFailureError(f"Command cwd is not a directory: {cwd_name or '.'!r}.")
         try:
             result = self._commands.run(
-                command, timeout_seconds=_timeout_argument(arguments)
+                command,
+                timeout_seconds=_timeout_argument(arguments),
+                cwd=cwd,
+                stdin_text=stdin_text,
+                environment=environment,
             )
         except (TypeError, ValueError) as unusable:
             raise ToolFailureError(str(unusable)) from unusable
@@ -645,6 +677,54 @@ def _text_argument(
     if not allow_empty and not value.strip():
         raise ToolFailureError(f"{name!r} must not be blank.")
     return value
+
+
+def _optional_text_argument(
+    arguments: Mapping[str, Any], name: str, *, allow_empty: bool = False
+) -> str | None:
+    """Return an optional string while rejecting explicit null and wrong types."""
+    if name not in arguments:
+        return None
+    value = arguments[name]
+    if not isinstance(value, str):
+        raise ToolFailureError(f"{name!r} must be a string when supplied.")
+    if not allow_empty and not value.strip():
+        raise ToolFailureError(f"{name!r} must not be blank.")
+    return value
+
+
+def _command_environment_argument(
+    arguments: Mapping[str, Any],
+) -> dict[str, str] | None:
+    """Validate a bounded environment overlay accepted by process launchers."""
+    if "environment" not in arguments:
+        return None
+    value = arguments["environment"]
+    if not isinstance(value, Mapping):
+        raise ToolFailureError("'environment' must be an object of string values.")
+    if len(value) > _MAX_COMMAND_ENVIRONMENT_VARIABLES:
+        raise ToolFailureError(
+            f"'environment' may contain at most {_MAX_COMMAND_ENVIRONMENT_VARIABLES} variables."
+        )
+    result: dict[str, str] = {}
+    total = 0
+    for key, item in value.items():
+        if not isinstance(key, str) or not key or "=" in key or "\0" in key:
+            raise ToolFailureError(
+                "Environment variable names must be non-empty strings without '=' or NUL."
+            )
+        if not isinstance(item, str) or "\0" in item:
+            raise ToolFailureError(
+                f"Environment variable {key!r} must have a string value without NUL."
+            )
+        total += len(key) + len(item)
+        result[key] = item
+    if total > _MAX_COMMAND_ENVIRONMENT_CHARACTERS:
+        raise ToolFailureError(
+            "'environment' names and values are too large "
+            f"(maximum {_MAX_COMMAND_ENVIRONMENT_CHARACTERS} characters)."
+        )
+    return result
 
 
 def _optional_positive_integer(

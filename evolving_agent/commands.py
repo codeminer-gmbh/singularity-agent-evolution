@@ -16,9 +16,10 @@ import codecs
 import os
 import signal
 import subprocess  # noqa: S404 - running commands is this module's purpose
+import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, TextIO
@@ -100,7 +101,13 @@ class CommandRunner:
         self._budget = budget
 
     def run(
-        self, command: Sequence[str], *, timeout_seconds: int | None = None
+        self,
+        command: Sequence[str],
+        *,
+        timeout_seconds: int | None = None,
+        cwd: Path | None = None,
+        stdin_text: str | None = None,
+        environment: Mapping[str, str] | None = None,
     ) -> CommandResult:
         """Run one command to completion or to its bound.
 
@@ -116,6 +123,11 @@ class CommandRunner:
             timeout_seconds: How long it may run; the default bound when none
                 is given, and never more than the maximum or what is left of
                 the run.
+            cwd: An alternate working directory. The tool layer is responsible
+                for proving it is contained in the workspace.
+            stdin_text: Text made available on standard input. When omitted,
+                standard input is the null device as before.
+            environment: Values to overlay on the inherited process environment.
 
         Returns:
             The exit status and the captured streams, truncated. A command the
@@ -131,11 +143,24 @@ class CommandRunner:
         limit = self._bounded_timeout(timeout_seconds)
         if limit is None:
             return CommandResult(argv, None, "", _NO_TIME_LEFT, False)
+        child_input = None
+        if stdin_text is not None:
+            # A seekable anonymous file avoids the classic large-stdin pipe
+            # deadlock while stdout and stderr are drained independently.
+            child_input = tempfile.TemporaryFile()
+            child_input.write(stdin_text.encode("utf-8"))
+            child_input.seek(0)
+        child_environment = None
+        if environment is not None:
+            child_environment = os.environ.copy()
+            child_environment.update(environment)
         try:
             started = subprocess.Popen(  # noqa: S603
-                argv, cwd=self._cwd, stdin=subprocess.DEVNULL,
+                argv, cwd=cwd or self._cwd,
+                stdin=child_input if child_input is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 encoding="utf-8", errors="replace", start_new_session=True,
+                env=child_environment,
             )
         # ``Popen`` also raises ValueError for OS-level argument defects such
         # as an embedded NUL.  The tool boundary must report that to the
@@ -146,6 +171,11 @@ class CommandRunner:
             return CommandResult(
                 argv, None, "", self._bounded(f"The command could not be run: {unrunnable}"), False
             )
+        finally:
+            # Popen duplicates the descriptor for the child, so the parent no
+            # longer needs to retain the potentially large input file.
+            if child_input is not None:
+                child_input.close()
         assert started.stdout is not None and started.stderr is not None
         stdout = _StreamDrain(started.stdout, self._output_limit)
         stderr = _StreamDrain(started.stderr, self._output_limit)
