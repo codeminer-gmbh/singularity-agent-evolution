@@ -50,6 +50,36 @@ class FileEntry:
     byte_size: int
 
 
+def _refuse_root_symlink_components(root: Path) -> None:
+    """Reject a workspace whose lexical path reaches its directory through a link.
+
+    Checking only ``root.is_symlink()`` is insufficient for a path such as
+    ``/mounted-link/workspace``: the final component is an ordinary directory,
+    but creating, clearing, or resolving beneath it operates outside the
+    lexical authority supplied in ``AGENT_WORKSPACE``.  ``Path.resolve`` cannot
+    discover this after the fact because it deliberately follows the link.
+    Walk existing components with ``lstat`` instead.  Missing components are
+    safe to leave to ``mkdir(parents=True)`` and cannot have existing children.
+    """
+    lexical = Path(os.path.abspath(os.fspath(root)))
+    current = Path(lexical.anchor)
+    for part in lexical.parts[1:]:
+        current /= part
+        try:
+            mode = os.lstat(current).st_mode
+        except FileNotFoundError:
+            return
+        except OSError as unusable:
+            raise WorkspaceError(
+                f"The workspace {root} cannot be inspected: {unusable}"
+            ) from unusable
+        if stat.S_ISLNK(mode):
+            raise WorkspaceError(
+                f"The workspace {root} passes through symbolic link {current} "
+                "and cannot be used."
+            )
+
+
 class Workspace:
     """A contained directory tree: the only files this agent can touch."""
 
@@ -69,9 +99,9 @@ class Workspace:
         return self._root
 
     def prepare(self) -> None:
-        """Make sure the root exists, is a real directory, and is not a link.
+        """Make sure the root exists through no symlink and is a directory.
 
-        A linked root is different from a link *inside* a workspace: every
+        A linked root or ancestor is different from a link *inside* a workspace: every
         later call resolves it before checking descendants, meaning operations
         such as ``clear`` could silently modify the link target.  The workspace
         environment variable is an authority boundary, not an instruction to
@@ -79,26 +109,20 @@ class Workspace:
         before ``mkdir`` can follow it.
 
         Raises:
-            WorkspaceError: If the root exists as something other than a real
-                directory, is a symbolic link, or cannot be created.
+            WorkspaceError: If the root or one of its existing ancestors is a
+                symbolic link, it is not a directory, or it cannot be created.
 
         """
-        if self._root.is_symlink():
-            raise WorkspaceError(
-                f"The workspace {self._root} is a symbolic link and cannot be used."
-            )
+        _refuse_root_symlink_components(self._root)
         try:
             self._root.mkdir(parents=True, exist_ok=True)
         except OSError as unusable:
             raise WorkspaceError(
                 f"The workspace {self._root} cannot be used: {unusable}"
             ) from unusable
-        # Check again after creation: apart from documenting the invariant, it
-        # avoids accepting a root replaced between the first check and mkdir.
-        if self._root.is_symlink():
-            raise WorkspaceError(
-                f"The workspace {self._root} is a symbolic link and cannot be used."
-            )
+        # Check again after creation.  This also detects a root or an ancestor
+        # replaced between the first check and mkdir.
+        _refuse_root_symlink_components(self._root)
         if not self._root.is_dir():
             raise WorkspaceError(f"The workspace {self._root} is not a directory.")
 
