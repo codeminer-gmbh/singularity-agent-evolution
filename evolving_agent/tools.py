@@ -33,6 +33,15 @@ class ToolFailureError(Exception):
 
 
 @dataclass(frozen=True)
+class ImageResult:
+    """A model-viewable image returned by a workspace tool."""
+
+    data: bytes
+    mime_type: str
+    text: str
+
+
+@dataclass(frozen=True)
 class ToolDefinition:
     """One capability, as it is published to a model."""
 
@@ -212,6 +221,23 @@ class WorkspaceTools:
                 },
             ),
             ToolDefinition(
+                name="inspect_image",
+                description=(
+                    "View an image from the workspace. Returns the actual image to the "
+                    "model for visual inspection (PNG, JPEG, GIF, or WebP; maximum 10 MB)."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Image path relative to the workspace root.",
+                        }
+                    },
+                    "required": ["path"],
+                },
+            ),
+            ToolDefinition(
                 name="write_file",
                 description=(
                     "Write one file of the workspace, replacing it if it "
@@ -377,7 +403,7 @@ class WorkspaceTools:
             ),
         )
 
-    def call(self, name: str, arguments: Mapping[str, Any]) -> str:
+    def call(self, name: str, arguments: Mapping[str, Any]) -> str | ImageResult:
         """Perform one published tool call and return what it produced.
 
         Args:
@@ -399,6 +425,7 @@ class WorkspaceTools:
             "fetch_url": self._fetch_url,
             "read_file": self._read_file,
             "read_document": self._read_document,
+            "inspect_image": self._inspect_image,
             "write_file": self._write_file,
             "edit_file": self._edit_file,
             "apply_edits": self._apply_edits,
@@ -416,6 +443,24 @@ class WorkspaceTools:
             return handler(arguments)
         except (WorkspaceError, WebFetchError, DocumentError, PatchError) as refused:
             raise ToolFailureError(str(refused)) from refused
+
+    def _inspect_image(self, arguments: Mapping[str, Any]) -> ImageResult:
+        """Return a bounded image as native multimodal tool content."""
+        path = _text_argument(arguments, "path")
+        data = self._workspace.read_bytes(path, max_bytes=10_000_000)
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            mime = "image/png"
+        elif data.startswith(b"\xff\xd8\xff"):
+            mime = "image/jpeg"
+        elif data.startswith((b"GIF87a", b"GIF89a")):
+            mime = "image/gif"
+        elif len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            mime = "image/webp"
+        else:
+            raise ToolFailureError(
+                f"{path!r} is not a supported PNG, JPEG, GIF, or WebP image."
+            )
+        return ImageResult(data=data, mime_type=mime, text=f"Image loaded from {path!r}.")
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
         """Return the workspace's files, one per line, with their sizes."""
