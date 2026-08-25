@@ -44,6 +44,11 @@ _INTERNAL_ERROR = -32603
 
 _NOTIFICATION_PREFIX = "notifications/"
 
+# Stdio is a protocol boundary, not a trusted in-memory API.  Keeping one
+# request bounded prevents a peer without a newline from making the server
+# retain an unbounded string before it can report a parse failure.
+_MAX_MESSAGE_CHARACTERS = 1_000_000
+
 
 class WorkspaceMcpServer:
     """Answers MCP requests by calling this agent's workspace tools."""
@@ -65,14 +70,26 @@ class WorkspaceMcpServer:
             writer: Where answers are written, one JSON message per line.
 
         """
-        for line in reader:
-            if not line.strip():
+        while True:
+            line = reader.readline(_MAX_MESSAGE_CHARACTERS + 1)
+            if not line:
+                return
+            if len(line) > _MAX_MESSAGE_CHARACTERS:
+                # ``readline(size)`` leaves the rest of an overlong line in
+                # the stream. Drain it in bounded chunks so it produces one
+                # error, rather than treating every chunk as a new request.
+                while line and not line.endswith("\n"):
+                    line = reader.readline(_MAX_MESSAGE_CHARACTERS + 1)
+                answer = _encode_response(
+                    _error(None, _PARSE_ERROR, "The message exceeds the maximum permitted size.")
+                )
+            elif not line.strip():
                 continue
-            answer = self.handle_line(line)
-            if answer is None:
-                continue
-            writer.write(f"{answer}\n")
-            writer.flush()
+            else:
+                answer = self.handle_line(line)
+            if answer is not None:
+                writer.write(f"{answer}\n")
+                writer.flush()
 
     def handle_line(self, line: str) -> str | None:
         """Answer one received line.
@@ -85,20 +102,24 @@ class WorkspaceMcpServer:
             notification and needs none.
 
         """
+        if len(line) > _MAX_MESSAGE_CHARACTERS:
+            return _encode_response(
+                _error(None, _PARSE_ERROR, "The message exceeds the maximum permitted size.")
+            )
         try:
             # Python accepts NaN and Infinity by default even though JSON does
             # not. Reject them so this server never emits them in a response.
             message = json.loads(line, parse_constant=_reject_nonstandard_number)
         except (json.JSONDecodeError, ValueError) as malformed:
-            return json.dumps(
+            return _encode_response(
                 _error(None, _PARSE_ERROR, f"The message is not JSON: {malformed}")
             )
         if not isinstance(message, dict):
-            return json.dumps(
+            return _encode_response(
                 _error(None, _INVALID_REQUEST, "A message must be a JSON object.")
             )
         answer = self.handle(message)
-        return None if answer is None else json.dumps(answer)
+        return None if answer is None else _encode_response(answer)
 
     def handle(self, message: Mapping[str, Any]) -> dict[str, Any] | None:
         """Answer one parsed message.
@@ -230,6 +251,25 @@ def _published(tool: ToolDefinition) -> dict[str, Any]:
         "description": tool.description,
         "inputSchema": tool.input_schema,
     }
+
+
+def _encode_response(answer: Mapping[str, Any]) -> str:
+    """Serialize a response as strict JSON, containing bad published metadata.
+
+    Tool definitions normally originate in this program, but the transport is
+    also useful with alternate tool adapters.  Do not emit JavaScript-only
+    ``NaN``/``Infinity`` or let such metadata terminate the stdio server.
+    """
+    try:
+        return json.dumps(answer, allow_nan=False)
+    except (TypeError, ValueError):
+        identifier = answer.get("id")
+        if not _valid_identifier(identifier):
+            identifier = None
+        return json.dumps(
+            _error(identifier, _INTERNAL_ERROR, "The server produced a non-JSON response."),
+            allow_nan=False,
+        )
 
 
 def _content(text: str, *, is_error: bool) -> dict[str, Any]:
