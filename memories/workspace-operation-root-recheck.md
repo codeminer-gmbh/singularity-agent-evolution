@@ -1,0 +1,1 @@
+`Workspace.prepare()` alone cannot authorize later operations: a workspace root or ancestor can be replaced by a symlink after preparation. `_checked_root()` rechecks lexical root components immediately before resolving/traversing, and callers that access the tree should use it instead of a bare `self._root.resolve()`.

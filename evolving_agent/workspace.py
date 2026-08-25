@@ -126,6 +126,20 @@ class Workspace:
         if not self._root.is_dir():
             raise WorkspaceError(f"The workspace {self._root} is not a directory.")
 
+    def _checked_root(self) -> Path:
+        """Resolve the root only after rechecking its lexical authority.
+
+        ``prepare`` cannot make a later operation safe if a command replaces
+        the workspace directory or an ancestor with a symbolic link. Recheck
+        immediately before every operation that resolves or traverses it.
+        """
+        _refuse_root_symlink_components(self._root)
+        root = self._root.resolve()
+        # A replacement can occur between lstat and resolve; reject it rather
+        # than using the newly followed target.
+        _refuse_root_symlink_components(self._root)
+        return root
+
     def resolve(self, relative_path: str) -> Path:
         """Return the absolute path one relative path names inside this tree.
 
@@ -149,7 +163,7 @@ class Workspace:
             raise WorkspaceError(
                 f"{wanted!r} must be a relative path that stays inside the workspace."
             )
-        root = self._root.resolve()
+        root = self._checked_root()
         _refuse_symlink_components(root, PurePosixPath(wanted))
         resolved = (root / wanted).resolve()
         if resolved != root and root not in resolved.parents:
@@ -169,7 +183,7 @@ class Workspace:
         not an absent directory: silently omitting it could make validation
         approve a successor whose build input was never checked.
         """
-        root = self._root.resolve()
+        root = self._checked_root()
         if not root.is_dir():
             return
         for path in _contained_paths(root):
@@ -239,7 +253,7 @@ class Workspace:
     def delete(self, relative_path: str) -> None:
         """Remove one file or one directory tree from the workspace."""
         path = self.resolve(relative_path)
-        if path == self._root.resolve():
+        if path == self._checked_root():
             raise WorkspaceError("The workspace itself cannot be deleted.")
         if not path.exists():
             raise WorkspaceError(f"{relative_path!r} does not exist in the workspace.")
@@ -277,7 +291,7 @@ class Workspace:
     def clear(self) -> None:
         """Remove every eligible and ineligible child of the workspace root."""
         try:
-            children = tuple(self._root.iterdir())
+            children = tuple(self._checked_root().iterdir())
         except OSError as uncleareable:
             raise WorkspaceError(
                 f"The workspace {self._root} could not be cleared: {uncleareable}"
