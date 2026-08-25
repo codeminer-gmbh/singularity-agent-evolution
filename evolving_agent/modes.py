@@ -75,9 +75,14 @@ def run_improvement(settings: AgentSettings) -> RunReport:
         _LOG.info(
             "Initialized the workspace with %s files of this agent's source.", copied
         )
+    # RULES.md is an externally imposed contract, not material the improvement
+    # model may trade away for a local change.  Keep its exact digest separately
+    # from the whole-tree digest so a syntactically healthy candidate cannot
+    # publish after weakening its governing rules.
+    rules_digest = workspace.file_digest("RULES.md")
     started_from = workspace.digest()
     outcome, refusal = _improve(settings, workspace)
-    problems = successor_problems(workspace)
+    problems = _successor_problems(workspace, rules_digest)
     if problems:
         return _restored(
             settings, workspace, problems, restorable=restorable, refusal=refusal
@@ -309,6 +314,23 @@ def _final_answer(
         answer=reply.text,
         detail=f"answered after {outcome.steps} steps, because {outcome.reason}",
     )
+
+
+def _successor_problems(workspace: Workspace, rules_digest: str) -> tuple[str, ...]:
+    """Return ordinary validation failures plus immutable-rule tampering.
+
+    This check belongs after the agent has had its repair opportunities: a rule
+    edit is not a repairable implementation error but a reason to discard the
+    candidate (or restore the original tree).
+    """
+    problems = successor_problems(workspace)
+    try:
+        rules_unchanged = workspace.file_digest("RULES.md") == rules_digest
+    except WorkspaceError as unavailable:
+        return problems + (f"RULES.md cannot be verified: {unavailable}",)
+    if not rules_unchanged:
+        return problems + ("RULES.md was changed; externally enforced rules are immutable.",)
+    return problems
 
 
 def _listing(workspace: Workspace) -> str:
