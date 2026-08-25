@@ -218,6 +218,54 @@ class Workspace:
             return f"{text}\n... [truncated at {max_bytes} bytes]"
         return text
 
+    def replace_text(
+        self, relative_path: str, replacements: tuple[tuple[str, str], ...]
+    ) -> int:
+        """Apply exact, uniquely anchored replacements to one text file atomically.
+
+        Replacements are evaluated in order against an in-memory copy. Every
+        old fragment must occur exactly once at the point it is applied. The
+        file is not touched unless all fragments validate, which makes a stale
+        or under-specified model edit fail rather than changing the wrong code.
+
+        Args:
+            relative_path: File to edit, relative to this workspace.
+            replacements: Ordered ``(old_text, new_text)`` pairs. Old text may
+                not be empty; new text may be empty.
+
+        Returns:
+            The byte size of the complete edited file.
+
+        Raises:
+            WorkspaceError: If the path is not a readable UTF-8 file, an old
+                fragment is absent or ambiguous, or the result cannot be written.
+        """
+        if not replacements:
+            raise WorkspaceError("At least one replacement is required.")
+        path = self.resolve(relative_path)
+        if not path.is_file():
+            raise WorkspaceError(f"{relative_path!r} is not a file in the workspace.")
+        try:
+            content = path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError) as unreadable:
+            raise WorkspaceError(
+                f"{relative_path!r} could not be read as UTF-8 text: {unreadable}"
+            ) from unreadable
+        for position, (old_text, new_text) in enumerate(replacements, start=1):
+            if not old_text:
+                raise WorkspaceError(
+                    f"Replacement {position} has empty old text; give it an exact anchor."
+                )
+            occurrences = content.count(old_text)
+            if occurrences != 1:
+                detail = "was not found" if occurrences == 0 else f"occurs {occurrences} times"
+                raise WorkspaceError(
+                    f"Replacement {position} old text {detail} in {relative_path!r}; "
+                    "the file was not changed. Include more surrounding text or reread the file."
+                )
+            content = content.replace(old_text, new_text, 1)
+        return self.write_text(relative_path, content)
+
     def write_text(self, relative_path: str, content: str) -> int:
         """Write one file, creating the directories it needs."""
         path = self.resolve(relative_path)

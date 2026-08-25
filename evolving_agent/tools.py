@@ -98,6 +98,53 @@ class WorkspaceTools:
                 },
             ),
             ToolDefinition(
+                name="edit_file",
+                description=(
+                    "Edit an existing UTF-8 text file with one or more exact "
+                    "replacements. Each old_text must occur exactly once, and "
+                    "all edits are checked before the file changes. Prefer this "
+                    "over rewriting a whole file when making focused changes."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Path relative to the workspace root.",
+                        },
+                        "edits": {
+                            "type": "array",
+                            "minItems": 1,
+                            "description": (
+                                "Ordered exact replacements, evaluated against "
+                                "the result of the preceding replacement."
+                            ),
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "old_text": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "description": (
+                                            "Exact unique text to replace; include "
+                                            "surrounding context if it is ambiguous."
+                                        ),
+                                    },
+                                    "new_text": {
+                                        "type": "string",
+                                        "description": "Replacement text; may be empty.",
+                                    },
+                                },
+                                "required": ["old_text", "new_text"],
+                                "additionalProperties": False,
+                            },
+                        },
+                    },
+                    "required": ["path", "edits"],
+                    "additionalProperties": False,
+                },
+            ),
+            ToolDefinition(
                 name="delete_path",
                 description="Remove one file or directory from the workspace.",
                 input_schema={
@@ -159,6 +206,7 @@ class WorkspaceTools:
             "list_files": self._list_files,
             "read_file": self._read_file,
             "write_file": self._write_file,
+            "edit_file": self._edit_file,
             "delete_path": self._delete_path,
             "run_command": self._run_command,
         }
@@ -200,6 +248,13 @@ class WorkspaceTools:
             path, _text_argument(arguments, "content", allow_empty=True)
         )
         return f"Wrote {written} bytes to {path}."
+
+    def _edit_file(self, arguments: Mapping[str, Any]) -> str:
+        """Apply exact replacements to one file and report its resulting size."""
+        path = _text_argument(arguments, "path")
+        edits = _edit_arguments(arguments)
+        written = self._workspace.replace_text(path, edits)
+        return f"Applied {len(edits)} edit(s) to {path}; the file is now {written} bytes."
 
     def _delete_path(self, arguments: Mapping[str, Any]) -> str:
         """Remove one path and report that it is gone."""
@@ -255,6 +310,27 @@ def _text_argument(
     if not allow_empty and not value.strip():
         raise ToolFailureError(f"{name!r} must not be blank.")
     return value
+
+
+def _edit_arguments(arguments: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
+    """Return a validated, non-empty sequence of exact text replacements."""
+    value = arguments.get("edits")
+    if not isinstance(value, list) or not value:
+        raise ToolFailureError("'edits' must be a non-empty list of replacement objects.")
+    edits: list[tuple[str, str]] = []
+    for position, item in enumerate(value, start=1):
+        if not isinstance(item, Mapping):
+            raise ToolFailureError(f"Edit {position} must be an object.")
+        old_text = item.get("old_text")
+        new_text = item.get("new_text")
+        if not isinstance(old_text, str) or not old_text:
+            raise ToolFailureError(
+                f"Edit {position} 'old_text' must be a non-empty string."
+            )
+        if not isinstance(new_text, str):
+            raise ToolFailureError(f"Edit {position} 'new_text' must be a string.")
+        edits.append((old_text, new_text))
+    return tuple(edits)
 
 
 def _command_argument(arguments: Mapping[str, Any]) -> Sequence[str]:
