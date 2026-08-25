@@ -1,0 +1,1 @@
+`main.main` now catches unexpected `Exception` values from the mode runner, logs a full traceback to stderr, and returns failed-run status 1. This preserves the probe stdout-only-answer contract when a provider, mount, or tool adapter fails outside its dedicated exception type. Keep the narrow configuration/workspace mappings ahead of this fallback.
