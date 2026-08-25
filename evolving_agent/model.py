@@ -156,6 +156,7 @@ def _reply_of(answered: Response) -> ModelReply:
     """
     text = answered.output_text.strip()
     calls: list[ToolCall] = []
+    call_ids: set[str] = set()
     carried: list[Mapping[str, Any]] = []
     for position, item in enumerate(answered.output, start=1):
         dumped = item.model_dump(exclude_none=True)
@@ -169,9 +170,16 @@ def _reply_of(answered: Response) -> ModelReply:
         arguments = item.arguments
         if not isinstance(identifier, str) or not identifier:
             raise ValueError(f"function call {position} has no usable call ID")
+        if identifier in call_ids:
+            # A function-call output is matched only by ``call_id``.  Sending
+            # two outputs for one identifier makes the next provider request
+            # ambiguous (and commonly rejected), so do not let a malformed
+            # provider turn poison the session history.
+            raise ValueError(f"function call {position} repeats call ID {identifier!r}")
         if not isinstance(name, str) or not name:
             raise ValueError(f"function call {position} has no usable name")
         if not isinstance(arguments, str):
             raise ValueError(f"function call {position} has non-text arguments")
+        call_ids.add(identifier)
         calls.append(ToolCall(identifier=identifier, name=name, arguments=arguments or "{}"))
     return ModelReply(text=text, tool_calls=tuple(calls), output=tuple(carried))
