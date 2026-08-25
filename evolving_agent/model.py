@@ -188,6 +188,15 @@ class ModelClient:
                 f"The model client for {self.endpoint} could not be configured: "
                 f"{unavailable}"
             ) from unavailable
+        except Exception as unexpected:
+            # Client construction also reaches third-party HTTP and proxy
+            # configuration.  Compatible versions need not express every
+            # configuration fault as OpenAIError, but neither mode may lose its
+            # final report to one of those implementation-specific exceptions.
+            raise ModelUnavailableError(
+                f"The model client for {self.endpoint} failed unexpectedly while "
+                f"being configured: {_exception_text(unexpected)}"
+            ) from unexpected
 
     @property
     def endpoint(self) -> str:
@@ -237,6 +246,15 @@ class ModelClient:
             )
         except OpenAIError as unreachable:
             raise ModelUnavailableError(self._failure(unreachable)) from unreachable
+        except Exception as unexpected:
+            # The request boundary includes transports installed beneath the
+            # official client.  A gateway adapter or a mismatched dependency
+            # can raise its own exception class; turn it into the same report
+            # as an ordinary unavailable model instead of leaking a traceback.
+            raise ModelUnavailableError(
+                f"The model at {self.endpoint} failed unexpectedly while answering: "
+                f"{_exception_text(unexpected)}"
+            ) from unexpected
         try:
             if not answered.output:
                 raise ModelUnavailableError(
@@ -272,6 +290,15 @@ class ModelClient:
                 f"serve this request: {refused}"
             )
         return f"The model at {self.endpoint} did not answer: {refused}"
+
+
+def _exception_text(error: Exception) -> str:
+    """Return a nonblank, bounded description suitable for a run report."""
+    description = str(error).strip() or type(error).__name__
+    # Third-party errors sometimes contain a full HTTP response.  A report is
+    # useful only while it remains small enough for stderr and the final prompt.
+    return description[:1_000]
+
 
 
 def _reply_of(answered: Response) -> ModelReply:
