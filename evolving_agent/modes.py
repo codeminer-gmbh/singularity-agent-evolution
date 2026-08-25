@@ -163,7 +163,13 @@ def _improve(
         return _repaired(
             workspace, session, deadline, outcome, max_steps=settings.max_steps
         ), None
-    except (ModelUnavailableError, McpError) as unavailable:
+    except (ModelUnavailableError, McpError, WorkspaceError) as unavailable:
+        # A workspace failure can occur after the model has already changed
+        # files (for example while assembling the initial listing).  Treat it
+        # like any other failed dependency so ``run_improvement`` still runs
+        # successor validation and, for a workspace we initialized, restores
+        # the known-good source rather than letting this exception bypass that
+        # safety path.
         _LOG.error("The improvement run could not proceed: %s", unavailable)
         return None, str(unavailable)
 

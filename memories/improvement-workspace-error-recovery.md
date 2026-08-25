@@ -1,0 +1,1 @@
+`_improve` must convert `WorkspaceError` into its ordinary unavailable outcome. `run_improvement` then performs successor validation and, when it seeded the candidate workspace, restores the source snapshot on validation failure. Letting workspace errors escape bypasses that recovery path and can leave a damaged candidate behind.
