@@ -11,6 +11,7 @@ never listed, so a link a command dropped in the workspace cannot make this
 class read, hash or publish a byte from outside it.
 """
 
+import fnmatch
 import hashlib
 import os
 import shutil
@@ -53,6 +54,15 @@ class FileEntry:
 
     relative_path: str
     byte_size: int
+
+
+@dataclass(frozen=True)
+class ListingReport:
+    """One resumable, filtered page of workspace files."""
+
+    entries: tuple[FileEntry, ...]
+    offset: int
+    has_more: bool
 
 
 @dataclass(frozen=True)
@@ -240,6 +250,68 @@ class Workspace:
             if len(found) == _MAX_LISTED_FILES:
                 break
         return tuple(found)
+
+    def list_entries(
+        self,
+        *,
+        relative_path: str = ".",
+        pattern: str | None = None,
+        offset: int = 0,
+        limit: int = 200,
+    ) -> ListingReport:
+        """Return a resumable page of files below one path.
+
+        Unlike :meth:`entries`, this model-facing operation can reach files
+        beyond the first preview page. ``pattern`` is matched against each
+        workspace-relative POSIX path using shell-style wildcards. Filtering
+        happens before the offset is applied, so the continuation is stable as
+        long as the tree itself is not changed between calls.
+        """
+        if offset < 0:
+            raise WorkspaceError("Listing offset cannot be negative.")
+        if limit < 1 or limit > _MAX_LISTED_FILES:
+            raise WorkspaceError(
+                f"Listing limit must be between 1 and {_MAX_LISTED_FILES}."
+            )
+        if pattern is not None and not pattern:
+            raise WorkspaceError("Listing pattern cannot be empty.")
+
+        target = self.resolve(relative_path)
+        root = self._root.resolve()
+        if target.is_file():
+            candidates: Iterator[Path] = iter((target,))
+        elif target.is_dir():
+            candidates = _contained_paths(target)
+        else:
+            raise WorkspaceError(
+                f"{relative_path!r} is not a file or directory in the workspace."
+            )
+
+        found: list[FileEntry] = []
+        matched = 0
+        has_more = False
+        for path in candidates:
+            relative = path.relative_to(root)
+            if _is_skipped(relative):
+                continue
+            relative_name = relative.as_posix()
+            if pattern is not None and not fnmatch.fnmatchcase(relative_name, pattern):
+                continue
+            if matched < offset:
+                matched += 1
+                continue
+            if len(found) == limit:
+                has_more = True
+                break
+            try:
+                size = path.stat().st_size
+            except OSError as unreadable:
+                raise WorkspaceError(
+                    f"{relative_name!r} could not be inspected: {unreadable}"
+                ) from unreadable
+            found.append(FileEntry(relative_name, size))
+            matched += 1
+        return ListingReport(tuple(found), offset, has_more)
 
     def is_empty(self) -> bool:
         """Report whether the tree holds no file worth improving on."""

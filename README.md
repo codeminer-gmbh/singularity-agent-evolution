@@ -15,7 +15,9 @@ schemas. Those schemas become OpenAI Responses API function definitions, so
 there is only one tool registry. The model can inspect its workspace, apply
 single-file edits or transactional multi-file edit batches, run bounded
 commands, research the public web, observe their results, and repeat until it
-returns a final response. Web fetches turn HTML into readable linked text and
+returns a final response. Workspace discovery is filtered and resumable:
+`list_files` accepts a directory, basename glob, offset, and limit, and reports
+the next offset when more matches exist. Web fetches turn HTML into readable linked text and
 extract common downloaded documents (PDF, DOCX, XLSX, PPTX, EPUB, and ODF);
 large resources can be read in explicit character windows. Command calls may
 select a contained workspace subdirectory, supply standard input, and overlay

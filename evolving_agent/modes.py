@@ -347,13 +347,19 @@ def _final_answer(
 
 
 def _listing(workspace: Workspace) -> str:
-    """Return the workspace's files as the opening message shows them."""
-    entries = workspace.entries()
-    if not entries:
+    """Return a transparent preview of the workspace for the opening message."""
+    report = workspace.list_entries(limit=500)
+    if not report.entries:
         return "(the workspace is empty)"
-    return "\n".join(
-        f"  {entry.relative_path} ({entry.byte_size} bytes)" for entry in entries
-    )
+    lines = [
+        f"  {entry.relative_path} ({entry.byte_size} bytes)"
+        for entry in report.entries
+    ]
+    if report.has_more:
+        lines.append(
+            "  ... (more files exist; use list_files with offset=500 or a path/pattern)"
+        )
+    return "\n".join(lines)
 
 
 def _improvement_answer(outcome: SessionOutcome | None) -> str:

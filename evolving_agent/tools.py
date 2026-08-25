@@ -61,10 +61,38 @@ class WorkspaceTools:
             ToolDefinition(
                 name="list_files",
                 description=(
-                    "List every file in the workspace with its size in bytes. "
-                    "Takes no arguments."
+                    "List a resumable page of files with sizes. Narrow to a path or "
+                    "shell-style pattern in large workspaces; use the returned next "
+                    "offset to continue without losing files beyond the first page."
                 ),
-                input_schema={"type": "object", "properties": {}, "required": []},
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "File or directory to list; defaults to the workspace.",
+                            "default": ".",
+                        },
+                        "pattern": {
+                            "type": "string",
+                            "description": "Optional shell-style wildcard matched against workspace-relative paths, e.g. '*.py' or 'tests/*'.",
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Number of matching files to skip; defaults to 0.",
+                            "default": 0,
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 500,
+                            "description": "Maximum files in this page; defaults to 200.",
+                            "default": 200,
+                        },
+                    },
+                    "required": [],
+                },
             ),
             ToolDefinition(
                 name="search_files",
@@ -432,20 +460,52 @@ class WorkspaceTools:
             raise ToolFailureError(str(refused)) from refused
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
-        """Return the workspace's files, one per line, with their sizes."""
-        del arguments
-        entries = self._workspace.entries()
-        if not entries:
-            return "The workspace is empty."
-        listing = "\n".join(
-            f"{entry.relative_path} ({entry.byte_size} bytes)" for entry in entries
+        """Return one filtered, resumable page of files with their sizes."""
+        path = arguments.get("path", ".")
+        if not isinstance(path, str) or not path.strip():
+            raise ToolFailureError("'path' must be a non-blank string when supplied.")
+        pattern = arguments.get("pattern")
+        if pattern is not None and (not isinstance(pattern, str) or not pattern):
+            raise ToolFailureError("'pattern' must be a non-empty string when supplied.")
+        offset = arguments.get("offset", 0)
+        limit = arguments.get("limit", 200)
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ToolFailureError("'offset' must be a non-negative integer.")
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or limit < 1
+            or limit > 500
+        ):
+            raise ToolFailureError("'limit' must be an integer from 1 through 500.")
+
+        report = self._workspace.list_entries(
+            relative_path=path, pattern=pattern, offset=offset, limit=limit
         )
-        if len(listing) <= _MAX_LISTING_CHARACTERS:
-            return listing
-        return (
-            f"{listing[:_MAX_LISTING_CHARACTERS]}\n"
-            f"... [truncated at {_MAX_LISTING_CHARACTERS} characters]"
-        )
+        if not report.entries:
+            scope = "workspace" if path == "." else repr(path)
+            return f"No matching files in {scope}."
+
+        lines: list[str] = []
+        used = 0
+        for entry in report.entries:
+            line = f"{entry.relative_path} ({entry.byte_size} bytes)"
+            # Preserve complete path records. A clipped filename is not a usable
+            # listing and previously gave callers no way to recover the tail.
+            if lines and used + 1 + len(line) > _MAX_LISTING_CHARACTERS:
+                break
+            lines.append(line)
+            used += len(line) + (1 if len(lines) > 1 else 0)
+
+        emitted = len(lines)
+        if emitted < len(report.entries) or report.has_more:
+            next_offset = offset + emitted
+            lines.append(
+                f"[more matching files available; continue with offset={next_offset}]"
+            )
+        else:
+            lines.append(f"[end of listing; {emitted} matching files returned]")
+        return "\n".join(lines)
 
     def _search_files(self, arguments: Mapping[str, Any]) -> str:
         """Return bounded literal matches with source locations."""
