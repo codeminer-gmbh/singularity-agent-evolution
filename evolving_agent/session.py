@@ -43,6 +43,15 @@ part a model needs least.
 """
 
 _OBSERVATION_LIMIT = 8_000
+_MAX_TOOL_CALLS_PER_STEP = 16
+"""Most tool calls executed from one model exchange.
+
+A step is bounded by exchanges, not by the number of calls a provider happens
+to put in one response.  Without this separate limit, one malformed or overly
+enthusiastic response can turn a single step into unbounded filesystem and
+command work.  Calls beyond the limit still receive protocol-required result
+items, but are not executed and the model can schedule them in a later step.
+"""
 _LOGGED_ARGUMENT_CHARACTERS = 200
 _MAX_ARGUMENT_CHARACTERS = 200_000
 """Largest JSON tool argument payload accepted from one model response.
@@ -229,9 +238,13 @@ class ToolAgentSession:
                 {
                     "type": _TOOL_RESULT,
                     "call_id": call.identifier,
-                    "output": self._observe(steps, call),
+                    "output": (
+                        self._observe(steps, call)
+                        if position <= _MAX_TOOL_CALLS_PER_STEP
+                        else _deferred_call_observation(position)
+                    ),
                 }
-                for call in reply.tool_calls
+                for position, call in enumerate(reply.tool_calls, start=1)
             )
         return SessionOutcome(
             finished=False,
@@ -276,6 +289,21 @@ class ToolAgentSession:
                 "[error] the tool call failed unexpectedly "
                 f"({description[:_OBSERVATION_LIMIT]}); try another approach"
             )
+
+
+def _deferred_call_observation(position: int) -> str:
+    """Return the result for a call this exchange was too large to execute.
+
+    Responses requires one ``function_call_output`` for every call in the
+    carried turn.  Returning an ordinary tool error keeps that turn valid and
+    gives the model an actionable instruction instead of silently losing a
+    call identifier.
+    """
+    return (
+        "[error] this was tool call "
+        f"{position}, beyond the {_MAX_TOOL_CALLS_PER_STEP}-call limit for one "
+        "step; request it again in a later step"
+    )
 
 
 def _arguments(raw: str) -> dict[str, Any] | str:
@@ -334,15 +362,21 @@ def _recent(conversation: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
     The tail is cut back to where a turn begins. A tool call and its result name
     each other, so a tail that opens on either half of a pair opens on something
-    that refers to an item no longer there — which every provider rejects — and
-    the halves are dropped until what is left starts with a turn of its own.
+    that refers to an item no longer there — which every provider rejects.  One
+    unusually large newest tool turn is retained whole rather than discarded;
+    protocol validity and the model's observations matter more than a strict
+    item count in that exceptional case.
     """
     if len(conversation) <= _HISTORY_LIMIT + 2:
         return [dict(item) for item in conversation]
-    tail = list(conversation[-_HISTORY_LIMIT:])
-    while tail and tail[0].get("type") in _CONTINUES_A_TURN:
-        tail.pop(0)
-    return [dict(item) for item in (*conversation[:2], *tail)]
+    start = max(2, len(conversation) - _HISTORY_LIMIT)
+    # Keep the whole newest tool turn when its paired items alone exceed the
+    # normal history allowance.  Dropping every item in that turn is bounded,
+    # but leaves the model with neither the observations nor an explanation of
+    # calls deliberately deferred by the per-step execution limit.
+    while start > 2 and conversation[start].get("type") in _CONTINUES_A_TURN:
+        start -= 1
+    return [dict(item) for item in (*conversation[:2], *conversation[start:])]
 
 
 def _short(text: str) -> str:
