@@ -90,6 +90,15 @@ def main(argv: Sequence[str]) -> int:
     except WorkspaceError as unusable:
         _LOG.error("The workspace could not be used: %s", unusable)
         return _FAILED
+    except Exception:
+        # This is the last boundary around a user-facing run.  Individual
+        # subsystems translate expected faults to their domain errors, but an
+        # unexpected OS/library failure must still not leak a traceback to a
+        # probe's answer stream or turn an improvement run into an unreported
+        # crash.  ``exception`` deliberately retains the traceback on stderr,
+        # where an operator can diagnose it without contaminating stdout.
+        _LOG.exception("The run stopped because of an unexpected internal failure.")
+        return _FAILED
     if report.answer:
         sys.stdout.write(f"{report.answer}\n")
         sys.stdout.flush()
