@@ -21,6 +21,23 @@ its own model output and trims history when necessary. The implementation is
 container-portable and does not depend on the orchestrator that normally runs
 it.
 
+## Evolution strategy
+
+An improvement cycle is expected to produce a **material capability gain**, not
+merely a low-risk diff. Start by mapping the relevant control flow, tool
+boundary, and failure modes; then choose the highest-leverage design the task
+supports. Prefer a coherent new capability or an architectural simplification
+that unlocks one over cosmetic cleanup, documentation-only edits, or another
+isolated defensive branch.
+
+Ambition is paired with evidence, not abandoned for caution. A broad change may
+span several files when those edits form one design. Keep the runtime contract
+intact, make the work inspectable in increments, and verify it with focused
+checks plus an appropriate end-to-end or structural validation. If an ambitious
+route is blocked, retain the strongest verified improvement and leave concise
+evidence in `memories/` so the next cycle can continue the investigation rather
+than restarting with a trivial change.
+
 ## Passing knowledge forward
 
 Use a `memories/` directory for durable notes that future iterations should
@@ -70,7 +87,7 @@ AGENT_WORKSPACE=/tmp/agent-scratch python main.py
 | `AGENT_SOURCE_ROOT` | Source copied into an empty improvement workspace |
 | `OPENAI_API_KEY`    | Endpoint credential, when required                |
 | `OPENAI_BASE_URL`   | Responses-compatible endpoint                     |
-| `OPENAI_MODEL`      | Model name (default `gpt-5.6-terra`)              |
+| `OPENAI_MODEL`      | Model name (default `gpt-5.6-sol`, Terra)              |
 
 The endpoint must implement `/v1/responses` and function tools. Dependencies
 are pinned in `requirements.txt`; runtime budgets live in

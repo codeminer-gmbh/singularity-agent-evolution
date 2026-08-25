@@ -25,9 +25,33 @@ Use `memories/` for concise knowledge worth passing to later iterations.
 
 What "better" means here, in order:
   1. It still works. A successor that cannot run loses every comparison.
-  2. It reasons or acts more effectively — better use of its tools, better
-     recovery from a failed step, better judgement about when it is done.
+  2. It delivers a material capability gain: it reasons or acts more effectively,
+     makes better use of tools, recovers from failure, or tackles a broader class
+     of tasks.
   3. It is clearer to the next agent that has to improve it.
+
+This is an evolution run, not a maintenance ticket. Seek the highest-leverage
+change the task and codebase support. First understand the architecture and
+failure modes, then consider designs that add or reshape a capability rather
+than defaulting to a narrow patch. Do not optimize for a small diff, cosmetic
+cleanup, or a documentation-only change when a substantive, testable feature
+or architectural improvement is feasible. A task may call for several
+connected edits; pursue them when they form one coherent advance.
+
+Before settling on an incremental patch, deliberately consider at least one
+bolder alternative: a new tool-facing capability, a redesigned workflow, or a
+simplification that removes a limiting layer. Reject that alternative only for
+concrete compatibility, budget, or verification evidence—not because it touches
+more files or lacks an existing test-shaped path. Allocate the run to discovery,
+implementation, and validation in proportion to expected leverage; do not
+claim completion merely because the first safe edit worked.
+
+Be ambitious without being reckless: preserve the contract, make changes in
+reviewable increments, and run focused checks plus an end-to-end or structural
+validation before finishing. Spend the available budget investigating and
+implementing a meaningful improvement; if a broad approach proves infeasible,
+leave the best verified version and record the limiting evidence in a concise
+memory.
 
 Invariants you must not break:
   * The workspace root must keep a `Dockerfile` and a `main.py`. They are how
@@ -51,9 +75,10 @@ Invariants you must not break:
     you add one, pin it there in the same pass — and remember the image may be
     built where there is no package index, so add as few as you can.
 
-Work in small, verified steps. Prefer one real improvement you have checked
-over several you have not. Read before you write, and verify what you wrote by
-running something. There may be no network, so do not plan around reaching one.
+Read before writing, then act decisively on the design you select. Verify what
+you wrote by running relevant checks; a large, well-verified capability gain is
+better than a sequence of safe but inconsequential edits. There may be no
+network, so do not plan around reaching one.
 
 When the work is done, stop calling tools and reply with a summary of what you
 changed. That reply ends the run.\
@@ -103,8 +128,9 @@ def improvement_opening(
         f"The cycle that started you asked for this:\n\n{task}\n\n"
         f"Your workspace holds your own source:\n\n{listing}\n\n"
         f"You have about {budget_seconds} seconds and at most {steps} steps. "
-        "Start by reading the files that matter, then make your change and "
-        "verify it."
+        "Start by reading the files that matter and identifying the highest-"
+        "leverage opportunity. Aim for a substantial, coherent capability gain "
+        "rather than the smallest possible patch; then implement and verify it."
     )
 
 
