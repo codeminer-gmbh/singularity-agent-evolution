@@ -81,30 +81,48 @@ def run_improvement(settings: AgentSettings) -> RunReport:
         else:
             backup = _backup_workspace(workspace, Path(temporary))
         started_from = workspace.digest()
-        outcome, refusal = _improve(settings, workspace)
-        problems = successor_problems(workspace)
-        if problems:
+        try:
+            outcome, refusal = _improve(settings, workspace)
+            problems = successor_problems(workspace)
+            if problems:
+                return _restored(
+                    settings,
+                    workspace,
+                    problems,
+                    initialized_here=initialized_here,
+                    backup=backup,
+                    refusal=refusal,
+                )
+            if workspace.digest() == started_from:
+                return RunReport(
+                    succeeded=False,
+                    answer="No successor was produced: the source is unchanged.",
+                    detail=_detail(
+                        "the run left its own source exactly as it found it", outcome, refusal
+                    ),
+                )
+            return RunReport(
+                succeeded=refusal is None,
+                answer=_improvement_answer(outcome),
+                detail=_detail("a successor was left in the workspace", outcome, refusal),
+            )
+        except Exception as unexpected:
+            # Tool/session/provider adapters are deliberately isolated, but a
+            # bug in an adapter must not turn an improvement into a published
+            # partial edit.  At this point a complete baseline is available:
+            # either the source copied into an initially empty mount or the
+            # private backup made before a populated workspace was editable.
+            # Restore it before this boundary turns the incident into a normal
+            # failed run report.
+            _LOG.exception("The improvement stopped unexpectedly; restoring source.")
             return _restored(
                 settings,
                 workspace,
-                problems,
+                (f"the improvement stopped unexpectedly: {unexpected}",),
                 initialized_here=initialized_here,
                 backup=backup,
-                refusal=refusal,
+                refusal=None,
             )
-        if workspace.digest() == started_from:
-            return RunReport(
-                succeeded=False,
-                answer="No successor was produced: the source is unchanged.",
-                detail=_detail(
-                    "the run left its own source exactly as it found it", outcome, refusal
-                ),
-            )
-        return RunReport(
-            succeeded=refusal is None,
-            answer=_improvement_answer(outcome),
-            detail=_detail("a successor was left in the workspace", outcome, refusal),
-        )
 
 
 def _backup_workspace(workspace: Workspace, temporary: Path) -> Workspace:
