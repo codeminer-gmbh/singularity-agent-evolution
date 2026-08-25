@@ -264,6 +264,14 @@ class WorkspaceTools:
                                 "How long the command may run before it is stopped."
                             ),
                         },
+                        "stdin_text": {
+                            "type": "string",
+                            "maxLength": 1048576,
+                            "description": (
+                                "Optional text to send to the command's standard input. "
+                                "Input is encoded as UTF-8 and then stdin is closed."
+                            ),
+                        },
                     },
                     "required": ["command"],
                 },
@@ -426,7 +434,9 @@ class WorkspaceTools:
         command = _command_argument(arguments)
         try:
             result = self._commands.run(
-                command, timeout_seconds=_timeout_argument(arguments)
+                command,
+                timeout_seconds=_timeout_argument(arguments),
+                stdin_text=_stdin_argument(arguments),
             )
         except (TypeError, ValueError) as unusable:
             raise ToolFailureError(str(unusable)) from unusable
@@ -506,6 +516,16 @@ def _command_argument(arguments: Mapping[str, Any]) -> Sequence[str]:
     if not all(isinstance(argument, str) for argument in value):
         raise ToolFailureError("Every element of 'command' must be a string.")
     return [str(argument) for argument in value]
+
+
+def _stdin_argument(arguments: Mapping[str, Any]) -> str | None:
+    """Return optional command input, preserving an explicitly empty string."""
+    value = arguments.get("stdin_text")
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ToolFailureError("'stdin_text' must be a string when supplied.")
+    return value
 
 
 def _timeout_argument(arguments: Mapping[str, Any]) -> int | None:

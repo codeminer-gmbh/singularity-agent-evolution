@@ -100,7 +100,11 @@ class CommandRunner:
         self._budget = budget
 
     def run(
-        self, command: Sequence[str], *, timeout_seconds: int | None = None
+        self,
+        command: Sequence[str],
+        *,
+        timeout_seconds: int | None = None,
+        stdin_text: str | None = None,
     ) -> CommandResult:
         """Run one command to completion or to its bound.
 
@@ -116,6 +120,10 @@ class CommandRunner:
             timeout_seconds: How long it may run; the default bound when none
                 is given, and never more than the maximum or what is left of
                 the run.
+            stdin_text: Optional text delivered to the command's standard input.
+                When omitted, standard input is closed. Delivery is concurrent
+                with output draining, so commands can safely transform data larger
+                than an operating-system pipe buffer.
 
         Returns:
             The exit status and the captured streams, truncated. A command the
@@ -128,14 +136,22 @@ class CommandRunner:
 
         """
         argv = _require_argv(command)
+        if stdin_text is not None and not isinstance(stdin_text, str):
+            raise TypeError("Command standard input must be text when supplied.")
         limit = self._bounded_timeout(timeout_seconds)
         if limit is None:
             return CommandResult(argv, None, "", _NO_TIME_LEFT, False)
         try:
             started = subprocess.Popen(  # noqa: S603
-                argv, cwd=self._cwd, stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                encoding="utf-8", errors="replace", start_new_session=True,
+                argv,
+                cwd=self._cwd,
+                stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                start_new_session=True,
             )
         # ``Popen`` also raises ValueError for OS-level argument defects such
         # as an embedded NUL.  The tool boundary must report that to the
@@ -149,6 +165,11 @@ class CommandRunner:
         assert started.stdout is not None and started.stderr is not None
         stdout = _StreamDrain(started.stdout, self._output_limit)
         stderr = _StreamDrain(started.stderr, self._output_limit)
+        input_writer: _InputWriter | None = None
+        if stdin_text is not None:
+            assert started.stdin is not None
+            input_writer = _InputWriter(started.stdin, stdin_text)
+            input_writer.start()
         stdout.start()
         stderr.start()
         timed_out = False
@@ -168,10 +189,15 @@ class CommandRunner:
         # not wait forever for output that can never be useful.
         if cleanup_until is None:
             cleanup_until = time.monotonic() + self._cleanup_seconds()
-        if not _join_drains((stdout, stderr), _remaining_until(cleanup_until)):
+        workers: tuple[_ThreadWorker, ...] = (
+            (stdout, stderr)
+            if input_writer is None
+            else (input_writer, stdout, stderr)
+        )
+        if not _join_workers(workers, _remaining_until(cleanup_until)):
             timed_out = True
             _stop_process_group(started)
-            _join_drains((stdout, stderr), _remaining_until(cleanup_until))
+            _join_workers(workers, _remaining_until(cleanup_until))
         captured_stdout = stdout.text()
         captured_stderr = stderr.text()
         if timed_out:
@@ -200,14 +226,58 @@ class CommandRunner:
         return min(_SHUTDOWN_SECONDS, self._budget.remaining())
 
 
+class _ThreadWorker(Protocol):
+    """A bounded command I/O worker that can be joined."""
+
+    def join(self, timeout: float) -> bool:
+        """Wait up to ``timeout`` seconds and report whether it ended."""
+        ...
+
+
+class _InputWriter:
+    """Deliver standard input without blocking output draining or timeout logic."""
+
+    def __init__(self, stream: TextIO, text: str) -> None:
+        self._stream = stream
+        self._text = text
+        self._thread = threading.Thread(target=self._write, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def join(self, timeout: float) -> bool:
+        self._thread.join(timeout)
+        return not self._thread.is_alive()
+
+    def _write(self) -> None:
+        try:
+            self._stream.write(self._text)
+            self._stream.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            # Early-exiting consumers routinely close their end before all input
+            # arrives. That is command behavior, not a runner failure.
+            pass
+        finally:
+            try:
+                self._stream.close()
+            except (OSError, ValueError):
+                pass
+
+
 class _StreamDrain:
-    """Drain one subprocess pipe without retaining its unbounded contents."""
+    """Drain one subprocess pipe while retaining a bounded head and tail."""
 
     def __init__(self, stream: TextIO, limit: int) -> None:
         self._stream = stream
         self._limit = limit
-        self._parts: list[str] = []
-        self._length = 0
+        # Diagnostics usually introduce themselves at the start and explain a
+        # failure at the end. Keep both rather than spending the entire bound on
+        # progress output that happened before the useful traceback or summary.
+        self._head_limit = (limit + 1) // 2
+        self._tail_limit = limit - self._head_limit
+        self._head_parts: list[str] = []
+        self._head_length = 0
+        self._tail = ""
         self._truncated = False
         # ``TextIOWrapper.read(n)`` can wait for all n characters.  Read from
         # its buffered binary stream instead: a parent may have printed useful
@@ -223,10 +293,14 @@ class _StreamDrain:
         return not self._thread.is_alive()
 
     def text(self) -> str:
-        text = "".join(self._parts)
+        head = "".join(self._head_parts)
         if not self._truncated:
-            return text
-        return f"{text}\n... [truncated at {self._limit} characters]"
+            return head
+        marker = (
+            f"\n... [truncated; showing first {self._head_limit} and "
+            f"last {self._tail_limit} of more than {self._limit} characters] ...\n"
+        )
+        return f"{head}{marker}{self._tail}"
 
     def _read(self) -> None:
         binary_stream = self._stream.buffer
@@ -235,14 +309,20 @@ class _StreamDrain:
         self._keep(self._decoder.decode(b"", final=True))
 
     def _keep(self, chunk: str) -> None:
-        """Keep this decoded chunk's prefix while continuing to drain it."""
-        remaining = self._limit - self._length
+        """Keep this decoded chunk's bounded head/tail while draining it."""
+        remaining = self._head_limit - self._head_length
         if remaining > 0:
             kept = chunk[:remaining]
-            self._parts.append(kept)
-            self._length += len(kept)
-        if len(chunk) > remaining:
-            self._truncated = True
+            self._head_parts.append(kept)
+            self._head_length += len(kept)
+            chunk = chunk[len(kept) :]
+        if not chunk:
+            return
+        self._truncated = True
+        if self._tail_limit:
+            # Both operands stay bounded by the read size/output limit, so
+            # retained memory is independent of total process output.
+            self._tail = (self._tail + chunk)[-self._tail_limit :]
 
 
 def _remaining_until(until: float) -> float:
@@ -261,13 +341,14 @@ def _wait_for_exit(started: "subprocess.Popen[str]", timeout: float) -> None:
         pass
 
 
-def _join_drains(drains: Sequence[_StreamDrain], timeout: float) -> bool:
-    """Join pipe readers, sharing one small shutdown allowance between them."""
+def _join_workers(workers: Sequence[_ThreadWorker], timeout: float) -> bool:
+    """Join command I/O workers within one shared shutdown allowance."""
     until = time.monotonic() + timeout
-    for drain in drains:
-        if not drain.join(_remaining_until(until)):
-            return False
-    return True
+    all_stopped = True
+    for worker in workers:
+        if not worker.join(_remaining_until(until)):
+            all_stopped = False
+    return all_stopped
 
 
 def _bounded_text(stream: str, limit: int) -> str:
