@@ -13,10 +13,17 @@ import ast
 
 from evolving_agent.workspace import Workspace, WorkspaceError
 
-REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py", "requirements.txt")
-"""Build and runtime inputs that every iteration must retain at its root."""
+REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py", "requirements.txt", "RULES.md")
+"""Root files every iteration must retain.
 
-NONEMPTY_REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py")
+``RULES.md`` is not merely documentation: the run contract says that it is
+externally enforced and immutable. Its exact-content check belongs to the
+improvement transaction, where the starting version is available; requiring it
+here also prevents a missing rules file from being published by another caller
+of this validator.
+"""
+
+NONEMPTY_REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py", "RULES.md")
 """Required files that cannot be empty and still describe a runnable image.
 
 An empty requirements file is valid to pip: a future dependency-free successor
@@ -51,11 +58,6 @@ def successor_problems(workspace: Workspace) -> tuple[str, ...]:
         for required in NONEMPTY_REQUIRED_FILES
         if present.get(required) == 0
     )
-    # A nonempty text file is not necessarily a Docker build recipe. Catch the
-    # two structural omissions that otherwise guarantee a failed build or a
-    # container that cannot start this agent with no arguments. This is not a
-    # replacement for docker build: Docker's full grammar deliberately remains
-    # the builder's responsibility.
     if present.get("Dockerfile", 0) > 0:
         problems.extend(_dockerfile_problems(workspace))
     problems.extend(_unparsable(workspace, path) for path in sorted(present))
@@ -93,9 +95,6 @@ def _dockerfile_problems(workspace: Workspace) -> tuple[str, ...]:
         problems.append("Dockerfile has no FROM instruction")
     if not {"CMD", "ENTRYPOINT"}.intersection(keywords):
         problems.append("Dockerfile has no CMD or ENTRYPOINT for a no-argument start")
-    # A bare instruction is not a usable instruction: Docker will reject it
-    # during the build.  Check every occurrence, not just whether another
-    # valid-looking occurrence exists later in a multi-stage recipe.
     for keyword, argument in instructions:
         if keyword in {"FROM", "CMD", "ENTRYPOINT"} and not argument:
             problems.append(f"Dockerfile has a {keyword} instruction without an argument")
@@ -103,23 +102,12 @@ def _dockerfile_problems(workspace: Workspace) -> tuple[str, ...]:
 
 
 def _docker_instructions(source: str) -> set[str]:
-    """Find instruction keywords at Dockerfile logical-line starts.
-
-    Kept as a small public helper for callers that only need the old set view;
-    validation itself also needs each instruction's argument.
-    """
+    """Find instruction keywords at Dockerfile logical-line starts."""
     return {keyword for keyword, _ in _docker_instruction_lines(source)}
 
 
 def _docker_instruction_lines(source: str) -> tuple[tuple[str, str], ...]:
-    """Parse lightweight Dockerfile logical lines without mistaking continuations.
-
-    Docker permits a parser directive such as ``# escape=` `` before the first
-    instruction.  Respecting it matters here: treating a literal backslash as
-    a continuation under that directive can hide a later CMD and wrongly
-    discard a valid successor.  This is intentionally not a complete Docker
-    grammar; it extracts only instruction heads and their joined arguments.
-    """
+    """Parse lightweight Dockerfile logical lines without mistaking continuations."""
     escape = "\\"
     logical = ""
     found: list[tuple[str, str]] = []
@@ -144,8 +132,6 @@ def _docker_instruction_lines(source: str) -> tuple[tuple[str, str], ...]:
         parts = logical.split(None, 1)
         found.append((parts[0].upper(), parts[1].strip() if len(parts) > 1 else ""))
         logical = ""
-    # An unterminated continuation will be rejected by Docker.  Represent its
-    # partial instruction too, so a bare FROM/CMD/ENTRYPOINT is not accepted.
     if logical:
         parts = logical.split(None, 1)
         found.append((parts[0].upper(), parts[1].strip() if len(parts) > 1 else ""))
@@ -153,13 +139,7 @@ def _docker_instruction_lines(source: str) -> tuple[tuple[str, str], ...]:
 
 
 def _unparsable(workspace: Workspace, relative_path: str) -> str:
-    """Return why one Python file cannot be used, or nothing when it can.
-
-    Validation refuses a Python source file too large to parse within its
-    explicit safety limit rather than silently accepting unvalidated bytes.
-    That is conservative, but is preferable to publishing a tree that may fail
-    its first import merely because its invalid tail was outside a preview.
-    """
+    """Return why one Python file cannot be used, or nothing when it can."""
     if not relative_path.endswith(_PYTHON_SUFFIX):
         return ""
     try:
@@ -175,5 +155,5 @@ def _unparsable(workspace: Workspace, relative_path: str) -> str:
     try:
         ast.parse(source, filename=relative_path)
     except (SyntaxError, ValueError) as broken:
-        return f"{relative_path} does not parse: {broken}"
+        return f"{relative_path} cannot be parsed: {broken}"
     return ""

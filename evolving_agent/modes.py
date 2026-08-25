@@ -15,6 +15,7 @@ from, so the cycle carries an honest "no improvement" rather than a candidate
 that cannot be built.
 """
 
+import hashlib
 import logging
 import tempfile
 from dataclasses import dataclass
@@ -81,9 +82,12 @@ def run_improvement(settings: AgentSettings) -> RunReport:
         else:
             backup = _backup_workspace(workspace, Path(temporary))
         started_from = workspace.digest()
+        rules_before = _rules_digest(workspace)
         try:
             outcome, refusal = _improve(settings, workspace)
             problems = successor_problems(workspace)
+            if rules_before is None or rules_before != _rules_digest(workspace):
+                problems = (*problems, "RULES.md was changed or could not be read during the improvement run")
             if problems:
                 return _restored(
                     settings,
@@ -123,6 +127,25 @@ def run_improvement(settings: AgentSettings) -> RunReport:
                 backup=backup,
                 refusal=None,
             )
+
+
+def _rules_digest(workspace: Workspace) -> str | None:
+    """Hash the immutable rules file, or report its absence as ``None``.
+
+    A successor validator can establish that a rules file exists, but only this
+    transaction has the pre-edit version needed to establish that it was not
+    rewritten.  Read in chunks so an accidentally large rules file cannot add
+    a second unbounded read to the improvement path.
+    """
+    try:
+        path = workspace.resolve("RULES.md")
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            while chunk := handle.read(64 * 1024):
+                digest.update(chunk)
+    except (OSError, WorkspaceError):
+        return None
+    return digest.hexdigest()
 
 
 def _backup_workspace(workspace: Workspace, temporary: Path) -> Workspace:

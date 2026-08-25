@@ -1,0 +1,1 @@
+`RULES.md` is an externally immutable run input, not just a required output file. `successor_problems` now requires it, while `run_improvement` snapshots a streaming SHA-256 before model work and rejects/restores if it differs afterwards. Keep that comparison outside model repair: only the transaction knows the original bytes, so a repair pass cannot legitimize a rewrite.
