@@ -311,10 +311,25 @@ def _observe(tools: Tools, call: ToolCall) -> str:
 
 
 def _truncate(text: str) -> str:
+    """Bound an observation while preserving both context and conclusion.
+
+    Tool output is often structured as an introduction followed by the useful
+    result: command failures end in diagnostics, HTTP pages in references, and
+    test runs in summaries.  Prefix-only truncation made those tools appear to
+    succeed while hiding their decisive final lines.  A balanced head/tail
+    view costs the same context and works for every tool adapter, including
+    tools supplied by an external MCP server.
+    """
     if len(text) <= _OBSERVATION_LIMIT:
         return text
+    head_length = (_OBSERVATION_LIMIT + 1) // 2
+    tail_length = _OBSERVATION_LIMIT - head_length
     omitted = len(text) - _OBSERVATION_LIMIT
-    return f"{text[:_OBSERVATION_LIMIT]}\n[truncated {omitted} characters]"
+    return (
+        f"{text[:head_length]}\n"
+        f"[... {omitted} characters omitted ...]\n"
+        f"{text[-tail_length:]}"
+    )
 
 
 def _arguments(raw: Any) -> tuple[Mapping[str, Any] | None, str | None]:

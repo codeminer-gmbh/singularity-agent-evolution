@@ -104,8 +104,8 @@ class CommandRunner:
     ) -> CommandResult:
         """Run one command to completion or to its bound.
 
-        Output is drained while the child runs, but only the configured prefix
-        is retained.  ``Popen.communicate`` is intentionally not used: it
+        Output is drained while the child runs, but only a configured bounded
+        head and tail are retained.  ``Popen.communicate`` is intentionally not used: it
         buffers an unlimited stream before this class can truncate it, allowing
         a noisy test or build command to exhaust the agent's memory.
 
@@ -201,14 +201,22 @@ class CommandRunner:
 
 
 class _StreamDrain:
-    """Drain one subprocess pipe without retaining its unbounded contents."""
+    """Drain one subprocess pipe, retaining a bounded head and tail.
+
+    Compiler and test runners commonly print setup chatter first and the actual
+    failure summary last.  A prefix-only capture loses exactly the evidence an
+    agent needs to repair a failed command.  Keeping both ends remains strictly
+    bounded while preserving the command's context and its conclusion.
+    """
 
     def __init__(self, stream: TextIO, limit: int) -> None:
         self._stream = stream
         self._limit = limit
-        self._parts: list[str] = []
-        self._length = 0
-        self._truncated = False
+        self._head_limit = (limit + 1) // 2
+        self._tail_limit = limit - self._head_limit
+        self._head = ""
+        self._tail = ""
+        self._total = 0
         # ``TextIOWrapper.read(n)`` can wait for all n characters.  Read from
         # its buffered binary stream instead: a parent may have printed useful
         # output and exited while a descendant still holds the pipe open.
@@ -223,26 +231,34 @@ class _StreamDrain:
         return not self._thread.is_alive()
 
     def text(self) -> str:
-        text = "".join(self._parts)
-        if not self._truncated:
+        text = self._head + self._tail
+        if self._total <= self._limit:
             return text
-        return f"{text}\n... [truncated at {self._limit} characters]"
+        omitted = self._total - len(text)
+        return f"{self._head}\n... [{omitted} characters omitted] ...\n{self._tail}"
 
     def _read(self) -> None:
-        binary_stream = self._stream.buffer
-        while chunk := binary_stream.read1(_READ_CHUNK_CHARACTERS):
-            self._keep(self._decoder.decode(chunk))
-        self._keep(self._decoder.decode(b"", final=True))
+        try:
+            binary_stream = self._stream.buffer
+            while chunk := binary_stream.read1(_READ_CHUNK_CHARACTERS):
+                self._keep(self._decoder.decode(chunk))
+            self._keep(self._decoder.decode(b"", final=True))
+        except (OSError, ValueError):
+            # Cleanup may close a stubborn descendant's pipe to unblock this
+            # daemon drain.  Output retained before that point is still useful.
+            pass
+        finally:
+            self._stream.close()
 
     def _keep(self, chunk: str) -> None:
-        """Keep this decoded chunk's prefix while continuing to drain it."""
-        remaining = self._limit - self._length
-        if remaining > 0:
-            kept = chunk[:remaining]
-            self._parts.append(kept)
-            self._length += len(kept)
-        if len(chunk) > remaining:
-            self._truncated = True
+        """Keep the stream's bounded beginning and most recent ending."""
+        self._total += len(chunk)
+        needed = self._head_limit - len(self._head)
+        if needed > 0:
+            self._head += chunk[:needed]
+            chunk = chunk[needed:]
+        if self._tail_limit and chunk:
+            self._tail = (self._tail + chunk)[-self._tail_limit:]
 
 
 def _remaining_until(until: float) -> float:
@@ -271,9 +287,18 @@ def _join_drains(drains: Sequence[_StreamDrain], timeout: float) -> bool:
 
 
 def _bounded_text(stream: str, limit: int) -> str:
+    """Bound text without discarding the usually decisive conclusion."""
     if len(stream) <= limit:
         return stream
-    return f"{stream[:limit]}\n... [truncated at {limit} characters]"
+    head_length = (limit + 1) // 2
+    tail_length = limit - head_length
+    omitted = len(stream) - limit
+    tail = stream[-tail_length:] if tail_length else ""
+    return (
+        f"{stream[:head_length]}\n"
+        f"... [{omitted} characters omitted] ...\n"
+        f"{tail}"
+    )
 
 
 def _require_argv(command: Sequence[str]) -> tuple[str, ...]:

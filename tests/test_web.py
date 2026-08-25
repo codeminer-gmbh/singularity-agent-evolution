@@ -14,6 +14,14 @@ from evolving_agent.workspace import Workspace
 
 class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
+        if self.path.startswith("/empty?"):
+            body = b"<html><body><p>No results here</p></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path.startswith("/search?"):
             body = b"""<html><body>
                 <a class='result__a' href='//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fguide&amp;x=1'>Example &amp; Guide</a>
@@ -122,6 +130,25 @@ class WebSearchTests(unittest.TestCase):
             ],
             results,
         )
+
+    def test_falls_back_when_primary_has_no_recognizable_results(self) -> None:
+        with (
+            patch("evolving_agent.web._SEARCH_ENDPOINT", self.base + "/empty"),
+            patch("evolving_agent.web._FALLBACK_SEARCH_ENDPOINT", self.base + "/search"),
+        ):
+            results = web_search("fallback topic", max_results=1)
+        self.assertEqual(1, len(results))
+        self.assertEqual("Example & Guide", results[0].title)
+
+    def test_reports_each_backend_when_all_fail(self) -> None:
+        with (
+            patch("evolving_agent.web._SEARCH_ENDPOINT", self.base + "/empty"),
+            patch("evolving_agent.web._FALLBACK_SEARCH_ENDPOINT", self.base + "/missing"),
+            self.assertRaisesRegex(WebFetchError, "all search backends failed") as raised,
+        ):
+            web_search("unavailable topic")
+        self.assertIn("/empty", str(raised.exception))
+        self.assertIn("/missing", str(raised.exception))
 
     def test_rejects_invalid_arguments(self) -> None:
         for query in ("", " ", "x" * 501):
