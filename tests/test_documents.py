@@ -4,6 +4,7 @@ import io
 import tempfile
 import unittest
 import zipfile
+import zlib
 from pathlib import Path
 
 from evolving_agent.commands import CommandRunner
@@ -82,8 +83,43 @@ class DocumentExtractionTests(unittest.TestCase):
         self.assertIn("Hello & goodbye", text)
         self.assertNotIn("secret", text)
 
+    def test_pdf_extracts_literal_hex_array_and_unicode_text(self) -> None:
+        content = (
+            b"BT /F1 12 Tf 10 10 Td (Hello\\040\\(PDF\\)) Tj T* "
+            b"[<576f726c64> -180 (!) ] TJ ET\n"
+            b"BT <FEFF004E006500780074> Tj ET"
+        )
+        data = (
+            b"%PDF-1.4\n1 0 obj\n<< /Length 999 >>\nstream\n" + content
+            + b"\nendstream\nendobj\n%%EOF"
+        )
+        text = extract_document(data, "notes.pdf")
+        self.assertIn("Hello (PDF)\nWorld !", text)
+        self.assertIn("Next", text)
+
+    def test_pdf_applies_embedded_unicode_cmap_found_after_page(self) -> None:
+        content = b"BT /Custom 12 Tf <010203> Tj ET"
+        cmap = (
+            b"begincmap\n1 beginbfchar\n<01> <03A9>\nendbfchar\n"
+            b"1 beginbfrange\n<02> <03> <0041>\nendbfrange\nendcmap"
+        )
+        data = (
+            b"%PDF-1.7\n1 0 obj\n<<>>\nstream\n" + content + b"\nendstream\nendobj\n"
+            b"2 0 obj\n<<>>\nstream\n" + cmap + b"\nendstream\nendobj\n%%EOF"
+        )
+        self.assertIn("ΩAB", extract_document(data, "mapped.pdf"))
+
+    def test_pdf_decodes_flate_stream_and_skips_unsupported_resources(self) -> None:
+        content = b"BT (Compressed page text) Tj ET"
+        data = (
+            b"%PDF-1.7\n1 0 obj\n<< /Filter /DCTDecode >>\nstream\nnoise\nendstream\nendobj\n"
+            b"2 0 obj\n<< /Filter /FlateDecode >>\nstream\n" + zlib.compress(content)
+            + b"\nendstream\nendobj\n%%EOF"
+        )
+        self.assertIn("Compressed page text", extract_document(data, "report.pdf"))
+
     def test_rejects_unsupported_and_invalid_packages(self) -> None:
-        with self.assertRaisesRegex(DocumentError, "Unsupported"):
+        with self.assertRaisesRegex(DocumentError, "valid PDF"):
             extract_document(b"text", "notes.pdf")
         with self.assertRaisesRegex(DocumentError, "valid document ZIP"):
             extract_document(b"not a zip", "notes.docx")
@@ -117,7 +153,7 @@ class ReadDocumentToolTests(unittest.TestCase):
             root = Path(directory)
             (root / "bad.pdf").write_bytes(b"x")
             tools = WorkspaceTools(Workspace(root), CommandRunner(root))
-            with self.assertRaisesRegex(ToolFailureError, "Unsupported"):
+            with self.assertRaisesRegex(ToolFailureError, "valid PDF"):
                 tools.call("read_document", {"path": "bad.pdf"})
 
 
