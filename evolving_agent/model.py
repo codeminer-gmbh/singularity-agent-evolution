@@ -280,17 +280,29 @@ def _reply_of(answered: Response) -> ModelReply:
     The turn is kept twice over, and deliberately: once as the API described it,
     to be handed straight back, and once as the two things this agent does
     something with — what the model said, and what it wants run.
+
+    Responses-compatible gateways are not necessarily as strict as the official
+    API.  Validate fields that cross into the session here: otherwise a bad tool
+    argument can fail later in logging or JSON parsing, outside ``reply``'s
+    ``ModelUnavailableError`` boundary.
     """
-    return ModelReply(
-        text=answered.output_text.strip(),
-        tool_calls=tuple(
-            ToolCall(
-                identifier=item.call_id,
-                name=item.name,
-                arguments=item.arguments or "{}",
-            )
-            for item in answered.output
-            if isinstance(item, ResponseFunctionToolCall)
-        ),
-        output=tuple(item.model_dump(exclude_none=True) for item in answered.output),
-    )
+    text = answered.output_text
+    if not isinstance(text, str):
+        raise ValueError("response output_text is not text")
+    output: list[Mapping[str, Any]] = []
+    calls: list[ToolCall] = []
+    for item in answered.output:
+        dumped = item.model_dump(exclude_none=True)
+        if not isinstance(dumped, Mapping):
+            raise ValueError("a response output item is not an object")
+        output.append(dumped)
+        if isinstance(item, ResponseFunctionToolCall):
+            identifier, name, arguments = item.call_id, item.name, item.arguments
+            if not isinstance(identifier, str) or not identifier:
+                raise ValueError("a function call has no string call_id")
+            if not isinstance(name, str) or not name:
+                raise ValueError("a function call has no string name")
+            if arguments is not None and not isinstance(arguments, str):
+                raise ValueError("a function call has non-text arguments")
+            calls.append(ToolCall(identifier, name, arguments or "{}"))
+    return ModelReply(text=text.strip(), tool_calls=tuple(calls), output=tuple(output))

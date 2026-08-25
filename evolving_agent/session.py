@@ -279,7 +279,10 @@ def _arguments(raw: str) -> dict[str, Any] | str:
     """
     try:
         parsed = json.loads(raw or "{}")
-    except ValueError as malformed:
+    except (TypeError, ValueError) as malformed:
+        # ``ToolCall`` normally comes from ModelClient, but this boundary also
+        # protects alternate clients and malformed compatible gateways.  The
+        # JSON decoder raises TypeError for a non-text input.
         return f"the arguments are not valid JSON ({malformed}); send them again"
     if not isinstance(parsed, dict):
         return "the arguments must be a JSON object; send them again"
@@ -302,8 +305,14 @@ def _recent(conversation: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return [dict(item) for item in (*conversation[:2], *tail)]
 
 
-def _short(text: str) -> str:
-    """Return one value cut down to something a log line can carry."""
-    if len(text) <= _LOGGED_ARGUMENT_CHARACTERS:
-        return text
-    return f"{text[:_LOGGED_ARGUMENT_CHARACTERS]}…"
+def _short(text: object) -> str:
+    """Return one value cut down to something a log line can carry.
+
+    ``ToolCall.arguments`` is normally text, but logging happens before its
+    JSON validation.  Rendering an unexpected value first keeps a malformed
+    alternate model client from turning that diagnostic path into a crash.
+    """
+    rendered = text if isinstance(text, str) else repr(text)
+    if len(rendered) <= _LOGGED_ARGUMENT_CHARACTERS:
+        return rendered
+    return f"{rendered[:_LOGGED_ARGUMENT_CHARACTERS]}…"

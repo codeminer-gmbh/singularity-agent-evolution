@@ -1,0 +1,1 @@
+Validate Responses function-call `call_id`, `name`, and `arguments` as strings in `model._reply_of` before passing them to the session. A compatible gateway can otherwise make `_short` or `json.loads` crash outside the model-unavailable recovery boundary. Keep `_arguments` defensive for alternate model clients too: `json.loads` raises `TypeError` for non-text input.
