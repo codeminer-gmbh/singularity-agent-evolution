@@ -15,13 +15,13 @@ from evolving_agent.workspace import Workspace
 class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path.startswith("/search?"):
-            body = b"""<html><body>
-                <a class='result__a' href='//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fguide&amp;x=1'>Example &amp; Guide</a>
-                <a class='result__snippet'>A useful <b>current</b> reference.</a>
-                <a class='result__a' href='https://direct.example/news'>Direct news</a>
-                <div class='result__snippet'>Latest details.</div>
-                <a class='result__a' href='javascript:bad'>Bad</a>
-            </body></html>"""
+            body = b"""<html><body><ol>
+                <li class='b_algo'><h2><a href='https://example.com/guide'>Example &amp; Guide</a></h2>
+                  <div><p>A useful <b>current</b> reference.</p></div></li>
+                <li class='b_algo'><h2><a href='https://direct.example/news'>Direct news</a></h2>
+                  <p>Latest details.</p></li>
+                <li><h2><a href='javascript:bad'>Bad</a></h2></li>
+            </ol></body></html>"""
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -108,7 +108,7 @@ class WebSearchTests(unittest.TestCase):
         with patch("evolving_agent.web._SEARCH_ENDPOINT", endpoint):
             results = web_search("release notes", max_results=5)
         self.assertEqual(
-            [
+            (
                 SearchResult(
                     title="Example & Guide",
                     url="https://example.com/guide",
@@ -119,7 +119,7 @@ class WebSearchTests(unittest.TestCase):
                     url="https://direct.example/news",
                     snippet="Latest details.",
                 ),
-            ],
+            ),
             results,
         )
 

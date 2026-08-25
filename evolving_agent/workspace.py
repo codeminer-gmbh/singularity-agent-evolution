@@ -16,7 +16,7 @@ import os
 import shutil
 import stat
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -53,6 +53,24 @@ class FileEntry:
 
     relative_path: str
     byte_size: int
+
+
+@dataclass(frozen=True)
+class TextEdit:
+    """One guarded replacement in a potentially multi-file edit transaction."""
+
+    relative_path: str
+    old_text: str
+    new_text: str
+    replace_all: bool = False
+
+
+@dataclass(frozen=True)
+class TextEditResult:
+    """What one requested replacement changed."""
+
+    relative_path: str
+    replacements: int
 
 
 @dataclass(frozen=True)
@@ -331,6 +349,89 @@ class Workspace:
                 f"{relative_path!r} could not be edited: {unwritable}"
             ) from unwritable
         return count, written
+
+    def replace_texts(self, edits: Sequence[TextEdit]) -> tuple[TextEditResult, ...]:
+        """Apply a group of exact replacements after validating the whole group.
+
+        Edits to the same file are evaluated in request order, so a later edit
+        may intentionally target text introduced by an earlier one.  Every
+        path and old-text precondition is checked against in-memory content
+        before any file is written.  Each affected file is then committed only
+        once.  If an I/O failure occurs part way through commit, files already
+        committed are restored to their original content where possible.
+
+        This gives model-generated refactors an important property individual
+        tool calls cannot provide: one stale excerpt cannot leave the other
+        files in a half-applied semantic change.
+        """
+        if not edits:
+            raise WorkspaceError("At least one text edit is required.")
+
+        # Paths, including harmless aliases such as ``./module.py``, are keyed
+        # by their resolved location so all edits for one file share a buffer.
+        originals: dict[Path, str] = {}
+        updated: dict[Path, str] = {}
+        display_paths: dict[Path, str] = {}
+        results: list[TextEditResult] = []
+        for edit in edits:
+            if not edit.old_text:
+                raise WorkspaceError("The text to replace must not be empty.")
+            path = self.resolve(edit.relative_path)
+            if not path.is_file():
+                raise WorkspaceError(
+                    f"{edit.relative_path!r} is not a file in the workspace."
+                )
+            if path not in originals:
+                try:
+                    original = path.read_text(encoding="utf-8")
+                except (OSError, UnicodeError) as unreadable:
+                    raise WorkspaceError(
+                        f"{edit.relative_path!r} could not be read as UTF-8 text: "
+                        f"{unreadable}"
+                    ) from unreadable
+                originals[path] = original
+                updated[path] = original
+                display_paths[path] = edit.relative_path
+
+            current = updated[path]
+            occurrences = current.count(edit.old_text)
+            if occurrences == 0:
+                raise WorkspaceError(
+                    f"The requested old text was not found in {edit.relative_path!r} "
+                    "while validating the edit group; no files were changed."
+                )
+            if occurrences > 1 and not edit.replace_all:
+                raise WorkspaceError(
+                    f"The requested old text occurs {occurrences} times in "
+                    f"{edit.relative_path!r}; include more surrounding context or set "
+                    "replace_all to true. No files were changed."
+                )
+            count = occurrences if edit.replace_all else 1
+            updated[path] = current.replace(
+                edit.old_text, edit.new_text, -1 if edit.replace_all else 1
+            )
+            results.append(TextEditResult(edit.relative_path, count))
+
+        committed: list[Path] = []
+        try:
+            for path, content in updated.items():
+                _replace_text_atomically(path, content.encode("utf-8"))
+                committed.append(path)
+        except (OSError, UnicodeError) as unwritable:
+            rollback_failures: list[str] = []
+            for path in reversed(committed):
+                try:
+                    _replace_text_atomically(path, originals[path].encode("utf-8"))
+                except (OSError, UnicodeError) as rollback_error:
+                    rollback_failures.append(f"{display_paths[path]}: {rollback_error}")
+            detail = (
+                " Rollback also failed for " + "; ".join(rollback_failures) + "."
+                if rollback_failures
+                else " Previously committed files were restored."
+            )
+            raise WorkspaceError(f"The edit group could not be committed: {unwritable}.{detail}") from unwritable
+
+        return tuple(results)
 
     def search_text(
         self,

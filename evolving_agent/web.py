@@ -20,6 +20,9 @@ _MAX_DOWNLOAD_BYTES = 2_000_000
 _DEFAULT_CHARACTERS = 20_000
 _MAX_REDIRECTS = 5
 _USER_AGENT = "EvolvingAgent/1.0 (bounded text fetcher)"
+# Kept as a module constant both to make the backend explicit and to permit
+# deterministic local testing without making a public network request.
+_SEARCH_ENDPOINT = "https://www.bing.com/search"
 _TEXT_TYPES = (
     "application/json",
     "application/ld+json",
@@ -344,7 +347,7 @@ def web_search(
     if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or not 1 <= timeout_seconds <= 60:
         raise WebFetchError("timeout_seconds must be an integer between 1 and 60")
 
-    url = "https://www.bing.com/search?q=" + quote_plus(query.strip()) + "&setlang=en-US&cc=US"
+    url = _SEARCH_ENDPOINT + "?q=" + quote_plus(query.strip()) + "&setlang=en-US&cc=US"
     redirects = _Redirects()
     request = Request(url, headers={
         "User-Agent": _USER_AGENT,
