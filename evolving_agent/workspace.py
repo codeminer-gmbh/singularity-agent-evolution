@@ -28,6 +28,11 @@ _MAX_READ_BYTES = 64_000
 _MAX_LISTED_FILES = 500
 """How many paths one model-facing listing returns, so a large tree cannot fill the context."""
 
+_MAX_SEARCH_BYTES = 32_000_000
+_MAX_SEARCH_MATCHES = 200
+_MAX_SEARCH_LINE_BYTES = 16_000
+"""Bounds that keep a model-requested source search responsive and readable."""
+
 _SKIPPED_DIRECTORY_NAMES = frozenset({"__pycache__", ".git"})
 """Directories that are never copied into a workspace and never listed.
 
@@ -48,6 +53,25 @@ class FileEntry:
 
     relative_path: str
     byte_size: int
+
+
+@dataclass(frozen=True)
+class SearchMatch:
+    """One line containing a literal source-search query."""
+
+    relative_path: str
+    line_number: int
+    line: str
+
+
+@dataclass(frozen=True)
+class SearchReport:
+    """Bounded search results plus whether the bounds omitted any input."""
+
+    matches: tuple[SearchMatch, ...]
+    files_searched: int
+    bytes_searched: int
+    truncated: bool
 
 
 def _refuse_root_symlink_components(root: Path) -> None:
@@ -202,21 +226,186 @@ class Workspace:
         """Report whether the tree holds no file worth improving on."""
         return next(self.iter_entries(), None) is None
 
-    def read_text(self, relative_path: str, *, max_bytes: int = _MAX_READ_BYTES) -> str:
-        """Return one file's text, truncated to a readable size."""
+    def read_text(
+        self,
+        relative_path: str,
+        *,
+        max_bytes: int = _MAX_READ_BYTES,
+        start_line: int | None = None,
+        line_count: int | None = None,
+    ) -> str:
+        """Return bounded text, optionally selecting a line window.
+
+        A line window lets a model inspect a search result deep in a large file
+        without transferring everything before it.  The byte bound still
+        applies to the selected window.
+        """
         path = self.resolve(relative_path)
         if not path.is_file():
             raise WorkspaceError(f"{relative_path!r} is not a file in the workspace.")
+        if (start_line is None) != (line_count is None):
+            raise WorkspaceError("start_line and line_count must be supplied together.")
+        if start_line is not None and (start_line < 1 or line_count is None or line_count < 1):
+            raise WorkspaceError("Line windows require positive integers.")
         try:
-            content = path.read_bytes()
+            if start_line is None:
+                content = path.read_bytes()
+                selected = content[:max_bytes]
+                truncated = len(content) > max_bytes
+                marker = f"... [truncated at {max_bytes} bytes]"
+            else:
+                chunks: list[bytes] = []
+                selected_size = 0
+                truncated = False
+                with path.open("rb") as source:
+                    for number, line in enumerate(source, 1):
+                        if number < start_line:
+                            continue
+                        if number >= start_line + line_count:
+                            break
+                        remaining = max_bytes - selected_size
+                        if len(line) > remaining:
+                            chunks.append(line[: max(remaining, 0)])
+                            truncated = True
+                            break
+                        chunks.append(line)
+                        selected_size += len(line)
+                selected = b"".join(chunks)
+                marker = "... [selected line window truncated]"
         except OSError as unreadable:
             raise WorkspaceError(
                 f"{relative_path!r} could not be read: {unreadable}"
             ) from unreadable
-        text = content[:max_bytes].decode("utf-8", errors="replace")
-        if len(content) > max_bytes:
-            return f"{text}\n... [truncated at {max_bytes} bytes]"
+        text = selected.decode("utf-8", errors="replace")
+        if truncated:
+            return f"{text}\n{marker}"
         return text
+
+    def replace_text(
+        self,
+        relative_path: str,
+        old_text: str,
+        new_text: str,
+        *,
+        replace_all: bool = False,
+    ) -> tuple[int, int]:
+        """Replace exact text in a file atomically.
+
+        By default the old text must occur exactly once.  This makes a stale or
+        underspecified model edit fail instead of silently changing the wrong
+        location.  ``replace_all`` is explicit because broad replacement is
+        occasionally useful but should never happen by accident.
+
+        Returns:
+            A pair of the number of replacements and bytes in the resulting file.
+        """
+        if not old_text:
+            raise WorkspaceError("The text to replace must not be empty.")
+        path = self.resolve(relative_path)
+        if not path.is_file():
+            raise WorkspaceError(f"{relative_path!r} is not a file in the workspace.")
+        try:
+            original = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as unreadable:
+            raise WorkspaceError(
+                f"{relative_path!r} could not be read as UTF-8 text: {unreadable}"
+            ) from unreadable
+        occurrences = original.count(old_text)
+        if occurrences == 0:
+            raise WorkspaceError(
+                f"The requested old text was not found in {relative_path!r}; "
+                "read the current file and retry with an exact excerpt."
+            )
+        if occurrences > 1 and not replace_all:
+            raise WorkspaceError(
+                f"The requested old text occurs {occurrences} times in {relative_path!r}; "
+                "include more surrounding context or set replace_all to true."
+            )
+        count = occurrences if replace_all else 1
+        updated = original.replace(old_text, new_text, -1 if replace_all else 1)
+        try:
+            encoded = updated.encode("utf-8")
+            written = _replace_text_atomically(path, encoded)
+        except (OSError, UnicodeError) as unwritable:
+            raise WorkspaceError(
+                f"{relative_path!r} could not be edited: {unwritable}"
+            ) from unwritable
+        return count, written
+
+    def search_text(
+        self,
+        query: str,
+        *,
+        relative_path: str = ".",
+        case_sensitive: bool = True,
+    ) -> SearchReport:
+        """Find literal text in a file or subtree without following links.
+
+        Search is intentionally bounded.  Its report says when either input or
+        matches were cut off, allowing the caller to narrow the path or query.
+        Undecodable bytes are replaced for inspection rather than making one
+        generated or partly-binary file abort a source-tree search.
+        """
+        if not query:
+            raise WorkspaceError("A non-empty search query is required.")
+        target = self.resolve(relative_path)
+        if target.is_file():
+            candidates: Iterator[Path] = iter((target,))
+        elif target.is_dir():
+            candidates = _contained_paths(target)
+        else:
+            raise WorkspaceError(
+                f"{relative_path!r} is not a file or directory in the workspace."
+            )
+
+        root = self._root.resolve()
+        needle = query if case_sensitive else query.casefold()
+        matches: list[SearchMatch] = []
+        files_searched = 0
+        bytes_searched = 0
+        truncated = False
+        for path in candidates:
+            relative = path.relative_to(root)
+            if _is_skipped(relative):
+                continue
+            if bytes_searched >= _MAX_SEARCH_BYTES:
+                truncated = True
+                break
+            files_searched += 1
+            try:
+                with path.open("rb") as source:
+                    for line_number, raw_line in enumerate(source, 1):
+                        remaining = _MAX_SEARCH_BYTES - bytes_searched
+                        if remaining <= 0:
+                            truncated = True
+                            break
+                        consumed = min(len(raw_line), remaining)
+                        bytes_searched += consumed
+                        searchable = raw_line[: min(consumed, _MAX_SEARCH_LINE_BYTES)].decode(
+                            "utf-8", errors="replace"
+                        )
+                        haystack = searchable if case_sensitive else searchable.casefold()
+                        if needle in haystack:
+                            matches.append(
+                                SearchMatch(
+                                    relative.as_posix(),
+                                    line_number,
+                                    searchable.rstrip("\r\n")[:500],
+                                )
+                            )
+                            if len(matches) == _MAX_SEARCH_MATCHES:
+                                truncated = True
+                                break
+                        if consumed < len(raw_line):
+                            truncated = True
+                            break
+            except OSError as unreadable:
+                raise WorkspaceError(
+                    f"{relative.as_posix()!r} could not be searched: {unreadable}"
+                ) from unreadable
+            if truncated:
+                break
+        return SearchReport(tuple(matches), files_searched, bytes_searched, truncated)
 
     def write_text(self, relative_path: str, content: str) -> int:
         """Write one file, creating the directories it needs."""

@@ -60,9 +60,37 @@ class WorkspaceTools:
                 input_schema={"type": "object", "properties": {}, "required": []},
             ),
             ToolDefinition(
+                name="search_files",
+                description=(
+                    "Search for literal text in a workspace file or directory. "
+                    "Returns matching path, line number, and line text; results are bounded."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Non-empty literal text to find.",
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "File or directory to search; defaults to the whole workspace.",
+                            "default": ".",
+                        },
+                        "case_sensitive": {
+                            "type": "boolean",
+                            "description": "Whether letter case must match.",
+                            "default": True,
+                        },
+                    },
+                    "required": ["query"],
+                },
+            ),
+            ToolDefinition(
                 name="read_file",
                 description=(
-                    "Read one file of the workspace as text. Large files are truncated."
+                    "Read one file as text. Large reads are truncated; optional line "
+                    "windows can inspect a region deep in a file."
                 ),
                 input_schema={
                     "type": "object",
@@ -70,7 +98,18 @@ class WorkspaceTools:
                         "path": {
                             "type": "string",
                             "description": "Path relative to the workspace root.",
-                        }
+                        },
+                        "start_line": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "First 1-based line to return; use with line_count.",
+                        },
+                        "line_count": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 2000,
+                            "description": "Number of lines to return; use with start_line.",
+                        },
                     },
                     "required": ["path"],
                 },
@@ -95,6 +134,37 @@ class WorkspaceTools:
                         },
                     },
                     "required": ["path", "content"],
+                },
+            ),
+            ToolDefinition(
+                name="edit_file",
+                description=(
+                    "Edit an existing UTF-8 text file by replacing an exact excerpt. "
+                    "By default old_text must occur exactly once, so stale or ambiguous "
+                    "edits fail safely. Prefer this over rewriting a whole existing file."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Path relative to the workspace root.",
+                        },
+                        "old_text": {
+                            "type": "string",
+                            "description": "Exact existing text to replace; must not be empty.",
+                        },
+                        "new_text": {
+                            "type": "string",
+                            "description": "Replacement text; may be empty to delete the excerpt.",
+                        },
+                        "replace_all": {
+                            "type": "boolean",
+                            "description": "Replace every occurrence instead of requiring uniqueness.",
+                            "default": False,
+                        },
+                    },
+                    "required": ["path", "old_text", "new_text"],
                 },
             ),
             ToolDefinition(
@@ -157,8 +227,10 @@ class WorkspaceTools:
         """
         handlers = {
             "list_files": self._list_files,
+            "search_files": self._search_files,
             "read_file": self._read_file,
             "write_file": self._write_file,
+            "edit_file": self._edit_file,
             "delete_path": self._delete_path,
             "run_command": self._run_command,
         }
@@ -189,9 +261,43 @@ class WorkspaceTools:
             f"... [truncated at {_MAX_LISTING_CHARACTERS} characters]"
         )
 
+    def _search_files(self, arguments: Mapping[str, Any]) -> str:
+        """Return bounded literal matches with source locations."""
+        path_value = arguments.get("path", ".")
+        if not isinstance(path_value, str) or not path_value.strip():
+            raise ToolFailureError("'path' must be a non-blank string when supplied.")
+        report = self._workspace.search_text(
+            _text_argument(arguments, "query"),
+            relative_path=path_value,
+            case_sensitive=_boolean_argument(
+                arguments, "case_sensitive", default=True
+            ),
+        )
+        if report.matches:
+            lines = [
+                f"{match.relative_path}:{match.line_number}: {match.line}"
+                for match in report.matches
+            ]
+        else:
+            lines = ["No matches found."]
+        summary = (
+            f"[searched {report.files_searched} files, "
+            f"{report.bytes_searched} bytes"
+            + ("; results truncated—narrow the path or query" if report.truncated else "")
+            + "]"
+        )
+        lines.append(summary)
+        return "\n".join(lines)
+
     def _read_file(self, arguments: Mapping[str, Any]) -> str:
-        """Return one file's text."""
-        return self._workspace.read_text(_text_argument(arguments, "path"))
+        """Return one file's text, optionally from a bounded line window."""
+        start = _optional_positive_integer(arguments, "start_line")
+        count = _optional_positive_integer(arguments, "line_count", maximum=2000)
+        if (start is None) != (count is None):
+            raise ToolFailureError("'start_line' and 'line_count' must be supplied together.")
+        return self._workspace.read_text(
+            _text_argument(arguments, "path"), start_line=start, line_count=count
+        )
 
     def _write_file(self, arguments: Mapping[str, Any]) -> str:
         """Write one whole file and report what was written."""
@@ -200,6 +306,21 @@ class WorkspaceTools:
             path, _text_argument(arguments, "content", allow_empty=True)
         )
         return f"Wrote {written} bytes to {path}."
+
+    def _edit_file(self, arguments: Mapping[str, Any]) -> str:
+        """Apply one guarded exact-text edit and report its result."""
+        path = _text_argument(arguments, "path")
+        replacements, written = self._workspace.replace_text(
+            path,
+            _text_argument(arguments, "old_text"),
+            _text_argument(arguments, "new_text", allow_empty=True),
+            replace_all=_boolean_argument(arguments, "replace_all", default=False),
+        )
+        noun = "occurrence" if replacements == 1 else "occurrences"
+        return (
+            f"Edited {path}: replaced {replacements} {noun}; "
+            f"the file is now {written} bytes."
+        )
 
     def _delete_path(self, arguments: Mapping[str, Any]) -> str:
         """Remove one path and report that it is gone."""
@@ -254,6 +375,30 @@ def _text_argument(
         raise ToolFailureError(f"{name!r} is required and must be a string.")
     if not allow_empty and not value.strip():
         raise ToolFailureError(f"{name!r} must not be blank.")
+    return value
+
+
+def _optional_positive_integer(
+    arguments: Mapping[str, Any], key: str, *, maximum: int | None = None
+) -> int | None:
+    """Return a strict positive integer option, rejecting bools and excess."""
+    value = arguments.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ToolFailureError(f"'{key}' must be a positive integer when supplied.")
+    if maximum is not None and value > maximum:
+        raise ToolFailureError(f"'{key}' must be no greater than {maximum}.")
+    return value
+
+
+def _boolean_argument(
+    arguments: Mapping[str, Any], name: str, *, default: bool
+) -> bool:
+    """Return an optional strict boolean argument."""
+    value = arguments.get(name, default)
+    if not isinstance(value, bool):
+        raise ToolFailureError(f"{name!r} must be true or false.")
     return value
 
 
