@@ -16,7 +16,9 @@ that cannot be built.
 """
 
 import logging
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 
 from evolving_agent.mcp_client import McpClient, McpError, connect
 from evolving_agent.model import ModelClient, ModelUnavailableError
@@ -60,41 +62,63 @@ class RunReport:
 def run_improvement(settings: AgentSettings) -> RunReport:
     """Leave a successor to this agent in the workspace.
 
-    Args:
-        settings: The run as the environment described it.
-
-    Returns:
-        Whether a usable successor was left behind, and what happened.
-
+    A populated workspace is a valid way to start an improvement run: it may
+    already be the current source tree rather than an empty output mount.  In
+    that case retain a private copy before allowing edits.  Otherwise a failed
+    validation could leave a half-edited tree behind merely because this run
+    did not create the initial files.
     """
     workspace = Workspace(settings.workspace)
     workspace.prepare()
-    restorable = workspace.is_empty()
-    if restorable:
-        copied = workspace.copy_tree_from(settings.source_root)
-        _LOG.info(
-            "Initialized the workspace with %s files of this agent's source.", copied
-        )
-    started_from = workspace.digest()
-    outcome, refusal = _improve(settings, workspace)
-    problems = successor_problems(workspace)
-    if problems:
-        return _restored(
-            settings, workspace, problems, restorable=restorable, refusal=refusal
-        )
-    if workspace.digest() == started_from:
+    initialized_here = workspace.is_empty()
+    with tempfile.TemporaryDirectory(prefix="evolving-agent-backup-") as temporary:
+        backup: Workspace | None = None
+        if initialized_here:
+            copied = workspace.copy_tree_from(settings.source_root)
+            _LOG.info(
+                "Initialized the workspace with %s files of this agent's source.", copied
+            )
+        else:
+            backup = _backup_workspace(workspace, Path(temporary))
+        started_from = workspace.digest()
+        outcome, refusal = _improve(settings, workspace)
+        problems = successor_problems(workspace)
+        if problems:
+            return _restored(
+                settings,
+                workspace,
+                problems,
+                initialized_here=initialized_here,
+                backup=backup,
+                refusal=refusal,
+            )
+        if workspace.digest() == started_from:
+            return RunReport(
+                succeeded=False,
+                answer="No successor was produced: the source is unchanged.",
+                detail=_detail(
+                    "the run left its own source exactly as it found it", outcome, refusal
+                ),
+            )
         return RunReport(
-            succeeded=False,
-            answer="No successor was produced: the source is unchanged.",
-            detail=_detail(
-                "the run left its own source exactly as it found it", outcome, refusal
-            ),
+            succeeded=refusal is None,
+            answer=_improvement_answer(outcome),
+            detail=_detail("a successor was left in the workspace", outcome, refusal),
         )
-    return RunReport(
-        succeeded=refusal is None,
-        answer=_improvement_answer(outcome),
-        detail=_detail("a successor was left in the workspace", outcome, refusal),
-    )
+
+
+def _backup_workspace(workspace: Workspace, temporary: Path) -> Workspace:
+    """Copy a pre-existing source tree outside the writable workspace.
+
+    The backup uses the same eligible-file rules as source initialization, so
+    restoration cannot accidentally follow links supplied by the workspace.
+    It exists only for this run and is never published with the successor.
+    """
+    backup = Workspace(temporary / "source")
+    backup.prepare()
+    copied = backup.copy_tree_from(workspace.root)
+    _LOG.info("Backed up %s existing workspace files before editing.", copied)
+    return backup
 
 
 def run_probe(settings: AgentSettings) -> RunReport:
@@ -229,26 +253,19 @@ def _restored(
     workspace: Workspace,
     problems: tuple[str, ...],
     *,
-    restorable: bool,
+    initialized_here: bool,
+    backup: Workspace | None,
     refusal: str | None,
 ) -> RunReport:
-    """Put the source back when the successor cannot be salvaged.
-
-    Restoring is only possible when this run is what filled the workspace: a
-    tree that arrived already populated is somebody else's, and overwriting it
-    would destroy work this agent never did.
-    """
+    """Put the source that this run started from back after failed validation."""
     listed = "; ".join(problems)
     _LOG.error("The successor is not usable: %s", listed)
-    if not restorable:
-        return RunReport(
-            succeeded=False,
-            answer="No usable successor was produced.",
-            detail=_with_refusal(f"the successor is not usable: {listed}", refusal),
-        )
     try:
         workspace.clear()
-        restored = workspace.copy_tree_from(settings.source_root)
+        source = settings.source_root if initialized_here else backup.root if backup else None
+        if source is None:
+            raise WorkspaceError("no backup of the original workspace is available")
+        restored = workspace.copy_tree_from(source)
     except WorkspaceError as unrestorable:
         return RunReport(
             succeeded=False,
