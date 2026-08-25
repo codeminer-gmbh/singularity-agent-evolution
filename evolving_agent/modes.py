@@ -32,7 +32,7 @@ from evolving_agent.prompts import (
 )
 from evolving_agent.session import Deadline, SessionOutcome, ToolAgentSession
 from evolving_agent.settings import AgentSettings
-from evolving_agent.successor import successor_problems
+from evolving_agent.successor import file_hash, successor_problems
 from evolving_agent.workspace import Workspace, WorkspaceError
 
 _LOG = logging.getLogger(__name__)
@@ -82,8 +82,14 @@ def run_improvement(settings: AgentSettings) -> RunReport:
             backup = _backup_workspace(workspace, Path(temporary))
         started_from = workspace.digest()
         try:
+            # RULES.md is supplied by the evaluator and is immutable.  Snapshot
+            # it after initialization/backup so a model cannot publish a
+            # superficially valid successor by editing the contract it obeys.
+            rules_before = file_hash(workspace, "RULES.md")
             outcome, refusal = _improve(settings, workspace)
-            problems = successor_problems(workspace)
+            problems = successor_problems(
+                workspace, preserved_file_hashes={"RULES.md": rules_before}
+            )
             if problems:
                 return _restored(
                     settings,

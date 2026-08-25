@@ -10,24 +10,46 @@ experiment's tests and evaluators are for.
 """
 
 import ast
+import hashlib
+from collections.abc import Mapping
 
 from evolving_agent.workspace import Workspace, WorkspaceError
 
-REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py", "requirements.txt")
-"""Build and runtime inputs that every iteration must retain at its root."""
+REQUIRED_FILES: tuple[str, ...] = (
+    "Dockerfile",
+    "main.py",
+    "requirements.txt",
+    "README.md",
+    "RULES.md",
+)
+"""Build, runtime, and contract inputs that every iteration must retain at its root.
 
-NONEMPTY_REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py")
-"""Required files that cannot be empty and still describe a runnable image.
+``README.md`` remains the documented entry point for a future iteration, while
+``RULES.md`` is the externally enforced contract it must be able to read.  They
+are build-independent but not optional source artifacts: accepting a candidate
+that deleted either would violate the iteration contract before it was started."""
+
+NONEMPTY_REQUIRED_FILES: tuple[str, ...] = (
+    "Dockerfile",
+    "main.py",
+    "README.md",
+    "RULES.md",
+)
+"""Required files that cannot be empty and still describe a runnable iteration.
 
 An empty requirements file is valid to pip: a future dependency-free successor
 must be allowed to build, provided it retains the file that Docker copies.
+Unlike it, the entry-point documentation and runtime contract have no useful
+empty form.
 """
 
 _MAX_SCANNED_BYTES = 1_000_000
 _PYTHON_SUFFIX = ".py"
 
 
-def successor_problems(workspace: Workspace) -> tuple[str, ...]:
+def successor_problems(
+    workspace: Workspace, *, preserved_file_hashes: Mapping[str, str] | None = None
+) -> tuple[str, ...]:
     """Return everything that stops this tree being a usable next iteration.
 
     The workspace's model-facing listing is intentionally capped, but this is
@@ -59,7 +81,39 @@ def successor_problems(workspace: Workspace) -> tuple[str, ...]:
     if present.get("Dockerfile", 0) > 0:
         problems.extend(_dockerfile_problems(workspace))
     problems.extend(_unparsable(workspace, path) for path in sorted(present))
+    if preserved_file_hashes:
+        problems.extend(
+            _preserved_file_problem(workspace, path, expected)
+            for path, expected in preserved_file_hashes.items()
+        )
     return tuple(problem for problem in problems if problem)
+
+
+def file_hash(workspace: Workspace, relative_path: str) -> str:
+    """Return a streaming SHA-256 digest for one contained source file.
+
+    This deliberately reads the whole file rather than using model-facing read
+    limits.  It is used to protect small immutable contract files during an
+    improvement transaction without placing their contents in a prompt.
+    """
+    digest = hashlib.sha256()
+    try:
+        with workspace.resolve(relative_path).open("rb") as handle:
+            while chunk := handle.read(64 * 1024):
+                digest.update(chunk)
+    except (OSError, WorkspaceError) as unreadable:
+        raise WorkspaceError(f"{relative_path} could not be hashed: {unreadable}") from unreadable
+    return digest.hexdigest()
+
+
+def _preserved_file_problem(workspace: Workspace, relative_path: str, expected: str) -> str:
+    try:
+        actual = file_hash(workspace, relative_path)
+    except WorkspaceError as unreadable:
+        return f"{relative_path} could not be checked for preservation: {unreadable}"
+    if actual != expected:
+        return f"{relative_path} was changed even though it is an immutable contract file"
+    return ""
 
 
 def _dockerfile_problems(workspace: Workspace) -> tuple[str, ...]:
