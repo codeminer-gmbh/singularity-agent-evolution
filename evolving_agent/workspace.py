@@ -16,7 +16,7 @@ import os
 import shutil
 import stat
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -72,6 +72,24 @@ class SearchReport:
     files_searched: int
     bytes_searched: int
     truncated: bool
+
+
+@dataclass(frozen=True)
+class TextEdit:
+    """One guarded replacement in a batch of source edits."""
+
+    relative_path: str
+    old_text: str
+    new_text: str
+    replace_all: bool = False
+
+
+@dataclass(frozen=True)
+class EditBatchResult:
+    """The outcome of a validated batch of exact-text replacements."""
+
+    replacements: int
+    files: tuple[tuple[str, int], ...]
 
 
 def _refuse_root_symlink_components(root: Path) -> None:
@@ -331,6 +349,94 @@ class Workspace:
                 f"{relative_path!r} could not be edited: {unwritable}"
             ) from unwritable
         return count, written
+
+    def replace_text_batch(self, edits: Sequence[TextEdit]) -> EditBatchResult:
+        """Validate and apply several exact-text edits as one guarded operation.
+
+        Every path, UTF-8 decode, and occurrence guard is checked before any
+        file is written. Edits are evaluated in order, so several edits may
+        intentionally build on each other in the same file. This avoids the
+        especially harmful failure mode where a stale late edit leaves half of
+        a coordinated refactor installed. Each resulting file is then replaced
+        atomically using the same durable primitive as :meth:`replace_text`.
+        """
+        if not edits:
+            raise WorkspaceError("At least one text edit is required.")
+
+        originals: dict[Path, str] = {}
+        staged: dict[Path, str] = {}
+        labels: dict[Path, str] = {}
+        replacements = 0
+        for index, edit in enumerate(edits, 1):
+            if not edit.old_text:
+                raise WorkspaceError(f"Edit {index} has empty old text.")
+            path = self.resolve(edit.relative_path)
+            if path not in staged:
+                if not path.is_file():
+                    raise WorkspaceError(
+                        f"Edit {index}: {edit.relative_path!r} is not a file in the workspace."
+                    )
+                try:
+                    current = path.read_text(encoding="utf-8")
+                except (OSError, UnicodeError) as unreadable:
+                    raise WorkspaceError(
+                        f"Edit {index}: {edit.relative_path!r} could not be read as "
+                        f"UTF-8 text: {unreadable}"
+                    ) from unreadable
+                originals[path] = current
+                staged[path] = current
+                labels[path] = edit.relative_path
+
+            current = staged[path]
+            occurrences = current.count(edit.old_text)
+            if occurrences == 0:
+                raise WorkspaceError(
+                    f"Edit {index}: the requested old text was not found in "
+                    f"{edit.relative_path!r}; no files were changed."
+                )
+            if occurrences > 1 and not edit.replace_all:
+                raise WorkspaceError(
+                    f"Edit {index}: the requested old text occurs {occurrences} "
+                    f"times in {edit.relative_path!r}; include more context or set "
+                    "replace_all to true. No files were changed."
+                )
+            count = occurrences if edit.replace_all else 1
+            staged[path] = current.replace(
+                edit.old_text, edit.new_text, -1 if edit.replace_all else 1
+            )
+            replacements += count
+
+        written_files: list[tuple[str, int]] = []
+        completed: list[Path] = []
+        try:
+            for path, content in staged.items():
+                written = _replace_text_atomically(path, content.encode("utf-8"))
+                completed.append(path)
+                written_files.append((labels[path], written))
+        except (OSError, UnicodeError) as unwritable:
+            # Preflight catches ordinary mistakes. If storage itself fails after
+            # one commit, make a best effort to restore the earlier files.
+            rollback_errors: list[str] = []
+            # The failing helper may have raised while syncing the parent after
+            # os.replace already committed, so restore that path too.
+            rollback_paths = [path, *reversed(completed)]
+            for rollback_path in dict.fromkeys(rollback_paths):
+                try:
+                    _replace_text_atomically(
+                        rollback_path, originals[rollback_path].encode("utf-8")
+                    )
+                except (OSError, UnicodeError) as rollback_failure:
+                    rollback_errors.append(
+                        f"{labels[rollback_path]}: {rollback_failure}"
+                    )
+            detail = (
+                " Rollback also failed for " + "; ".join(rollback_errors)
+                if rollback_errors
+                else " Earlier writes were rolled back."
+            )
+            raise WorkspaceError(f"The edit batch could not be written: {unwritable}.{detail}") from unwritable
+
+        return EditBatchResult(replacements, tuple(written_files))
 
     def search_text(
         self,
