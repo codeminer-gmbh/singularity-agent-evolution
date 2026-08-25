@@ -56,6 +56,14 @@ class FileEntry:
 
 
 @dataclass(frozen=True)
+class ListingReport:
+    """One page of a source listing and the cursor for the next page."""
+
+    entries: tuple[FileEntry, ...]
+    next_offset: int | None
+
+
+@dataclass(frozen=True)
 class SearchMatch:
     """One line containing a literal source-search query."""
 
@@ -209,18 +217,74 @@ class Workspace:
             yield FileEntry(relative.as_posix(), byte_size)
 
     def entries(self) -> tuple[FileEntry, ...]:
-        """Return a bounded, sorted preview of regular files in the tree.
+        """Return the first bounded page of regular files in the tree.
 
-        The limit protects the model context. Code that makes a correctness
-        decision must use :meth:`iter_entries` instead, so a file after this
-        preview cannot evade validation or change detection.
+        Kept as the simple preview used in opening prompts. Model tools should
+        use :meth:`list_entries`, whose path and cursor make every part of a
+        large repository discoverable.
         """
-        found: list[FileEntry] = []
-        for entry in self.iter_entries():
-            found.append(entry)
-            if len(found) == _MAX_LISTED_FILES:
+        return self.list_entries().entries
+
+    def list_entries(
+        self,
+        relative_path: str = ".",
+        *,
+        offset: int = 0,
+        limit: int = _MAX_LISTED_FILES,
+    ) -> ListingReport:
+        """Return one stable page of eligible files below a path.
+
+        Unlike the historical root-only preview, this can focus on a subtree
+        and continue after a full page.  This matters for large repositories:
+        an alphabetically late package must not be permanently invisible to a
+        model merely because earlier packages filled its context budget.
+        """
+        if offset < 0:
+            raise WorkspaceError("A listing offset cannot be negative.")
+        if limit < 1 or limit > _MAX_LISTED_FILES:
+            raise WorkspaceError(
+                f"A listing limit must be between 1 and {_MAX_LISTED_FILES}."
+            )
+        target = self.resolve(relative_path)
+        root = self._root.resolve()
+        if not target.exists():
+            raise WorkspaceError(f"{relative_path!r} does not exist in the workspace.")
+
+        def candidates() -> Iterator[FileEntry]:
+            paths: Iterator[Path]
+            if target.is_file():
+                paths = iter((target,))
+            elif target.is_dir():
+                paths = _contained_paths(target)
+            else:
+                return
+            for path in paths:
+                relative = path.relative_to(root)
+                if _is_skipped(relative):
+                    continue
+                try:
+                    byte_size = path.stat().st_size
+                except OSError as unreadable:
+                    raise WorkspaceError(
+                        f"{relative.as_posix()!r} could not be inspected: {unreadable}"
+                    ) from unreadable
+                yield FileEntry(relative.as_posix(), byte_size)
+
+        page: list[FileEntry] = []
+        eligible_index = 0
+        has_more = False
+        for entry in candidates():
+            if eligible_index < offset:
+                eligible_index += 1
+                continue
+            if len(page) == limit:
+                has_more = True
                 break
-        return tuple(found)
+            page.append(entry)
+            eligible_index += 1
+        return ListingReport(
+            tuple(page), offset + len(page) if has_more else None
+        )
 
     def is_empty(self) -> bool:
         """Report whether the tree holds no file worth improving on."""
