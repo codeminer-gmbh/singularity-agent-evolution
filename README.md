@@ -21,6 +21,12 @@ its own model output and trims history when necessary. The implementation is
 container-portable and does not depend on the orchestrator that normally runs
 it.
 
+Before an improvement session gets write access, the agent takes a private
+snapshot of the complete workspace. If successor validation and repair cannot
+produce a usable tree, it restores that exact baseline, including files that
+are not exposed as model tools. This keeps a failed improvement from corrupting
+a source directory that was mounted already populated.
+
 ## Passing knowledge forward
 
 Use a `memories/` directory for durable notes that future iterations should

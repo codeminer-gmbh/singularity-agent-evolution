@@ -16,7 +16,10 @@ that cannot be built.
 """
 
 import logging
+import shutil
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 
 from evolving_agent.mcp_client import McpClient, McpError, connect
 from evolving_agent.model import ModelClient, ModelUnavailableError
@@ -69,25 +72,65 @@ def run_improvement(settings: AgentSettings) -> RunReport:
     """
     workspace = Workspace(settings.workspace)
     workspace.prepare()
-    restorable = workspace.is_empty()
-    if restorable:
+    if workspace.is_empty():
         copied = workspace.copy_tree_from(settings.source_root)
         _LOG.info(
             "Initialized the workspace with %s files of this agent's source.", copied
         )
+
+    # The usual improvement workspace is already populated with this agent's
+    # source.  Keep a private, byte-for-byte baseline before handing write
+    # access to the model: a failed repair must not make a mounted source tree
+    # unbuildable just because it was not initially empty.  ``copytree`` is
+    # deliberately used rather than Workspace.copy_tree_from so ignored build
+    # inputs and symlinks are restored as they arrived too; it copies links,
+    # never follows them.
+    try:
+        with tempfile.TemporaryDirectory(prefix="evolving-agent-baseline-") as temp:
+            baseline = Path(temp) / "workspace"
+            shutil.copytree(workspace.root, baseline, symlinks=True)
+            return _improvement_from_baseline(settings, workspace, baseline)
+    except (OSError, shutil.Error) as unsnapshottable:
+        return RunReport(
+            succeeded=False,
+            answer="No successor was produced.",
+            detail=f"the original workspace could not be safely backed up: {unsnapshottable}",
+        )
+
+
+def _improvement_from_baseline(
+    settings: AgentSettings, workspace: Workspace, baseline: Path
+) -> RunReport:
+    """Improve a workspace whose pre-run contents can be restored exactly."""
     started_from = workspace.digest()
     outcome, refusal = _improve(settings, workspace)
     problems = successor_problems(workspace)
     if problems:
-        return _restored(
-            settings, workspace, problems, restorable=restorable, refusal=refusal
-        )
+        return _restored(workspace, baseline, problems, refusal=refusal)
     if workspace.digest() == started_from:
+        # ``digest`` intentionally ignores bytecode and other ignored build
+        # by-products.  Do not leave those behind merely because the model did
+        # not make a material source change: besides keeping a no-op run
+        # genuinely non-mutating, this removes transient test artifacts from
+        # the mounted workspace rather than letting them affect a later pass.
+        try:
+            workspace.clear()
+            shutil.copytree(baseline, workspace.root, symlinks=True, dirs_exist_ok=True)
+        except (OSError, shutil.Error, WorkspaceError) as unrestorable:
+            return RunReport(
+                succeeded=False,
+                answer="No successor was produced.",
+                detail=(
+                    "the run left no material source change, but the original "
+                    f"workspace could not be put back: {unrestorable}"
+                ),
+            )
         return RunReport(
             succeeded=False,
             answer="No successor was produced: the source is unchanged.",
             detail=_detail(
-                "the run left its own source exactly as it found it", outcome, refusal
+                "the run left no material source change; the original workspace "
+                "was put back", outcome, refusal
             ),
         )
     return RunReport(
@@ -225,40 +268,28 @@ def _repaired(
 
 
 def _restored(
-    settings: AgentSettings,
     workspace: Workspace,
+    baseline: Path,
     problems: tuple[str, ...],
     *,
-    restorable: bool,
     refusal: str | None,
 ) -> RunReport:
-    """Put the source back when the successor cannot be salvaged.
-
-    Restoring is only possible when this run is what filled the workspace: a
-    tree that arrived already populated is somebody else's, and overwriting it
-    would destroy work this agent never did.
-    """
+    """Put back the exact pre-run tree when the successor cannot be salvaged."""
     listed = "; ".join(problems)
     _LOG.error("The successor is not usable: %s", listed)
-    if not restorable:
-        return RunReport(
-            succeeded=False,
-            answer="No usable successor was produced.",
-            detail=_with_refusal(f"the successor is not usable: {listed}", refusal),
-        )
     try:
         workspace.clear()
-        restored = workspace.copy_tree_from(settings.source_root)
-    except WorkspaceError as unrestorable:
+        shutil.copytree(baseline, workspace.root, symlinks=True, dirs_exist_ok=True)
+    except (OSError, shutil.Error, WorkspaceError) as unrestorable:
         return RunReport(
             succeeded=False,
             answer="No usable successor was produced.",
             detail=(
-                f"the successor is not usable ({listed}) and the source could "
-                f"not be put back: {unrestorable}"
+                f"the successor is not usable ({listed}) and the original source "
+                f"could not be put back: {unrestorable}"
             ),
         )
-    _LOG.info("Put %s files of the original source back in the workspace.", restored)
+    _LOG.info("Put the original workspace back unchanged.")
     return RunReport(
         succeeded=False,
         answer="No successor was produced: the source was put back unchanged.",
