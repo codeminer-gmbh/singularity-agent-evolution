@@ -54,7 +54,7 @@ class Workspace:
     """A contained directory tree: the only files this agent can touch."""
 
     def __init__(self, root: Path) -> None:
-        """Hold the root every path is resolved against.
+        """Hold the root every path is resolved against one root.
 
         Args:
             root: Directory the workspace lives in. It need not exist yet;
@@ -69,19 +69,36 @@ class Workspace:
         return self._root
 
     def prepare(self) -> None:
-        """Make sure the root exists and is a directory.
+        """Make sure the root exists, is a real directory, and is not a link.
+
+        A linked root is different from a link *inside* a workspace: every
+        later call resolves it before checking descendants, meaning operations
+        such as ``clear`` could silently modify the link target.  The workspace
+        environment variable is an authority boundary, not an instruction to
+        follow a path supplied by an untrusted tree, so reject that ambiguity
+        before ``mkdir`` can follow it.
 
         Raises:
-            WorkspaceError: If the root exists as something other than a
-                directory, or cannot be created.
+            WorkspaceError: If the root exists as something other than a real
+                directory, is a symbolic link, or cannot be created.
 
         """
+        if self._root.is_symlink():
+            raise WorkspaceError(
+                f"The workspace {self._root} is a symbolic link and cannot be used."
+            )
         try:
             self._root.mkdir(parents=True, exist_ok=True)
         except OSError as unusable:
             raise WorkspaceError(
                 f"The workspace {self._root} cannot be used: {unusable}"
             ) from unusable
+        # Check again after creation: apart from documenting the invariant, it
+        # avoids accepting a root replaced between the first check and mkdir.
+        if self._root.is_symlink():
+            raise WorkspaceError(
+                f"The workspace {self._root} is a symbolic link and cannot be used."
+            )
         if not self._root.is_dir():
             raise WorkspaceError(f"The workspace {self._root} is not a directory.")
 
@@ -211,125 +228,116 @@ class Workspace:
             ) from undeletable
 
     def copy_tree_from(self, source: Path) -> int:
-        """Copy a source tree in, leaving bytecode and metadata behind."""
-        origin = source.resolve()
-        if not origin.is_dir():
-            raise WorkspaceError(f"There is no source tree at {origin}.")
-        self.prepare()
+        """Copy eligible source files into the workspace, returning their count."""
+        source_root = source.resolve()
+        if not source_root.is_dir():
+            raise WorkspaceError(f"The source {source} is not a directory.")
         copied = 0
-        for path in _contained_paths(origin):
-            relative = path.relative_to(origin)
+        for path in _contained_paths(source_root):
+            relative = path.relative_to(source_root)
             if _is_skipped(relative):
                 continue
-            target = self._root / relative
+            target = self.resolve(relative.as_posix())
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(path, target)
+                shutil.copyfile(path, target)
             except OSError as uncopyable:
                 raise WorkspaceError(
-                    f"{relative.as_posix()!r} could not be copied into the workspace: {uncopyable}"
+                    f"{relative.as_posix()!r} could not be copied: {uncopyable}"
                 ) from uncopyable
             copied += 1
         return copied
 
     def clear(self) -> None:
-        """Remove everything in the tree, leaving the root in place."""
-        root = self._root.resolve()
-        if not root.is_dir():
-            return
-        for path in sorted(root.iterdir()):
+        """Remove every eligible and ineligible child of the workspace root."""
+        try:
+            children = tuple(self._root.iterdir())
+        except OSError as uncleareable:
+            raise WorkspaceError(
+                f"The workspace {self._root} could not be cleared: {uncleareable}"
+            ) from uncleareable
+        for child in children:
             try:
-                if path.is_dir() and not path.is_symlink():
-                    shutil.rmtree(path)
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
                 else:
-                    path.unlink()
+                    child.unlink()
             except OSError as undeletable:
                 raise WorkspaceError(
-                    f"The workspace could not be cleared: {undeletable}"
+                    f"{child.name!r} could not be removed: {undeletable}"
                 ) from undeletable
 
     def digest(self) -> str:
-        """Return one value that changes whenever eligible content changes."""
-        running = hashlib.sha256()
-        root = self._root.resolve()
-        for path in _contained_paths(root):
-            relative = path.relative_to(root)
-            if _is_skipped(relative):
-                continue
+        """Return a stable digest of every eligible source file."""
+        digest = hashlib.sha256()
+        for entry in self.iter_entries():
+            digest.update(entry.relative_path.encode("utf-8"))
+            digest.update(b"\0")
             try:
-                content = path.read_bytes()
+                with self.resolve(entry.relative_path).open("rb") as source:
+                    for block in iter(lambda: source.read(64 * 1024), b""):
+                        digest.update(block)
             except OSError as unreadable:
                 raise WorkspaceError(
-                    f"{relative.as_posix()!r} could not be read for the workspace digest: {unreadable}"
+                    f"{entry.relative_path!r} could not be digested: {unreadable}"
                 ) from unreadable
-            encoded_path = relative.as_posix().encode("utf-8")
-            running.update(len(encoded_path).to_bytes(8, "big"))
-            running.update(encoded_path)
-            running.update(len(content).to_bytes(8, "big"))
-            running.update(content)
-        return running.hexdigest()
+            digest.update(b"\0")
+        return digest.hexdigest()
 
 
-def _replace_text_atomically(path: Path, encoded: bytes) -> int:
-    """Replace ``path`` only after all of its new bytes are safely staged."""
-    descriptor: int | None = None
-    temporary = ""
-    try:
-        descriptor, temporary = tempfile.mkstemp(prefix=".evolving-agent-", dir=path.parent)
-        if path.exists():
-            os.fchmod(descriptor, stat.S_IMODE(path.stat().st_mode))
-        with os.fdopen(descriptor, "wb") as staged:
-            descriptor = None
-            staged.write(encoded)
-            staged.flush()
-            os.fsync(staged.fileno())
-        os.replace(temporary, path)
-        temporary = ""
-        return len(encoded)
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
-        if temporary:
+def _contained_paths(root: Path) -> Iterator[Path]:
+    """Yield regular files below root without following symbolic links."""
+    for parent, directories, filenames in os.walk(root, followlinks=False):
+        base = Path(parent)
+        directories[:] = sorted(
+            name for name in directories if not (base / name).is_symlink()
+        )
+        for name in sorted(filenames):
+            path = base / name
             try:
-                os.unlink(temporary)
-            except FileNotFoundError:
-                pass
+                mode = path.lstat().st_mode
+            except OSError as unreadable:
+                raise WorkspaceError(f"{path!s} could not be inspected: {unreadable}") from unreadable
+            if stat.S_ISREG(mode):
+                yield path
 
 
 def _is_skipped(relative: Path) -> bool:
-    """Return whether a path is metadata or bytecode rather than source."""
+    """Return whether this source-relative path is intentionally excluded."""
     return (
         any(part in _SKIPPED_DIRECTORY_NAMES for part in relative.parts)
         or relative.suffix in _BYTECODE_SUFFIXES
     )
 
 
-def _refuse_symlink_components(root: Path, relative: PurePosixPath) -> None:
-    """Reject a requested path containing an existing symbolic link."""
+def _refuse_symlink_components(root: Path, wanted: PurePosixPath) -> None:
+    """Raise if any existing component below root is a symbolic link."""
     current = root
-    for part in relative.parts:
-        current /= part
-        try:
-            if current.is_symlink():
-                raise WorkspaceError(
-                    f"{relative.as_posix()!r} contains a symbolic link and will not be used."
-                )
-        except OSError as unusable:
-            raise WorkspaceError(
-                f"{relative.as_posix()!r} could not be resolved safely: {unusable}"
-            ) from unusable
+    for part in wanted.parts:
+        current = current / part
+        if current.is_symlink():
+            raise WorkspaceError(f"{wanted.as_posix()!r} crosses a symbolic link.")
 
 
-def _contained_paths(root: Path) -> Iterator[Path]:
-    """Yield every file under one root, in order, following no symbolic link."""
+def _replace_text_atomically(path: Path, content: bytes) -> int:
+    """Replace one file with complete UTF-8 bytes, never a partial write.
+
+    The temporary file is created beside its destination so ``os.replace`` is
+    an atomic same-filesystem operation.  A failed write leaves the prior file
+    intact and removes the temporary file before reporting the original error.
+    """
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary = Path(temporary_name)
     try:
-        children = sorted(root.iterdir())
-    except OSError:
-        return
-    for child in children:
-        if child.is_symlink():
-            continue
-        if child.is_dir():
-            yield from _contained_paths(child)
-        elif child.is_file():
-            yield child
+        with os.fdopen(descriptor, "wb") as destination:
+            destination.write(content)
+            destination.flush()
+            os.fsync(destination.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return len(content)

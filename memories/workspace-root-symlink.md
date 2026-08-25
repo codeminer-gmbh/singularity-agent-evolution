@@ -1,0 +1,1 @@
+`Workspace.prepare()` must reject an existing symbolic-link root before `mkdir` follows it. Otherwise all contained operations, especially `clear`, act on the link target. Keep this alongside the existing descendant-link checks; validate normal and link roots after changing it.
