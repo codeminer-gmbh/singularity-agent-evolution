@@ -300,6 +300,38 @@ class Workspace:
             return f"{text}\n{marker}"
         return text
 
+    def read_bytes(self, relative_path: str, *, max_bytes: int) -> bytes:
+        """Read a binary workspace file, refusing it rather than truncating it.
+
+        Binary document formats cannot be meaningfully truncated.  Callers choose
+        an explicit bound appropriate to their parser; checking the size first also
+        avoids an accidental unbounded allocation.
+        """
+        path = self.resolve(relative_path)
+        if not path.is_file():
+            raise WorkspaceError(f"{relative_path!r} is not a file in the workspace.")
+        if max_bytes < 1:
+            raise WorkspaceError("Binary read limit must be positive.")
+        try:
+            size = path.stat().st_size
+            if size > max_bytes:
+                raise WorkspaceError(
+                    f"{relative_path!r} is too large ({size} bytes; limit {max_bytes})."
+                )
+            content = path.read_bytes()
+        except WorkspaceError:
+            raise
+        except OSError as unreadable:
+            raise WorkspaceError(
+                f"{relative_path!r} could not be read: {unreadable}"
+            ) from unreadable
+        if len(content) > max_bytes:
+            # The file may have grown between stat and read.
+            raise WorkspaceError(
+                f"{relative_path!r} grew beyond the {max_bytes}-byte binary read limit."
+            )
+        return content
+
     def apply_text_edits(
         self, edits: Sequence[ExactTextEdit]
     ) -> tuple[TextEditResult, ...]:

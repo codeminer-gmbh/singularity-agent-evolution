@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from evolving_agent.commands import CommandRunner
+from evolving_agent.documents import DocumentError, extract_document, page_text
 from evolving_agent.web import WebFetchError, fetch_url, web_search
 from evolving_agent.workspace import ExactTextEdit, Workspace, WorkspaceError
 
@@ -176,6 +177,37 @@ class WorkspaceTools:
                 },
             ),
             ToolDefinition(
+                name="read_document",
+                description=(
+                    "Extract readable text from a workspace document: DOCX, PPTX, XLSX, "
+                    "ODT/ODS/ODP, EPUB, or HTML. Use start_character to page through "
+                    "long documents. Archive expansion is safely bounded."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Document path relative to the workspace root.",
+                        },
+                        "start_character": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "First 1-based extracted character; defaults to 1.",
+                            "default": 1,
+                        },
+                        "max_characters": {
+                            "type": "integer",
+                            "minimum": 100,
+                            "maximum": 7000,
+                            "description": "Characters to return; defaults to 7000.",
+                            "default": 7000,
+                        },
+                    },
+                    "required": ["path"],
+                },
+            ),
+            ToolDefinition(
                 name="write_file",
                 description=(
                     "Write one file of the workspace, replacing it if it "
@@ -326,6 +358,7 @@ class WorkspaceTools:
             "web_search": self._web_search,
             "fetch_url": self._fetch_url,
             "read_file": self._read_file,
+            "read_document": self._read_document,
             "write_file": self._write_file,
             "edit_file": self._edit_file,
             "apply_edits": self._apply_edits,
@@ -340,7 +373,7 @@ class WorkspaceTools:
             )
         try:
             return handler(arguments)
-        except (WorkspaceError, WebFetchError) as refused:
+        except (WorkspaceError, WebFetchError, DocumentError) as refused:
             raise ToolFailureError(str(refused)) from refused
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
@@ -420,6 +453,22 @@ class WorkspaceTools:
             raise ToolFailureError("'start_line' and 'line_count' must be supplied together.")
         return self._workspace.read_text(
             _text_argument(arguments, "path"), start_line=start, line_count=count
+        )
+
+    def _read_document(self, arguments: Mapping[str, Any]) -> str:
+        """Extract and page text from a bounded binary document package."""
+        path = _text_argument(arguments, "path")
+        start = _optional_positive_integer(arguments, "start_character") or 1
+        maximum = _optional_positive_integer(
+            arguments, "max_characters", maximum=7000
+        ) or 7000
+        if maximum < 100:
+            raise ToolFailureError("'max_characters' must be at least 100.")
+        data = self._workspace.read_bytes(path, max_bytes=32_000_000)
+        return page_text(
+            extract_document(data, path),
+            start_character=start,
+            max_characters=maximum,
         )
 
     def _write_file(self, arguments: Mapping[str, Any]) -> str:
