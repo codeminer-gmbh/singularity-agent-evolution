@@ -16,7 +16,9 @@ import os
 import shutil
 import stat
 import tempfile
-from collections.abc import Iterator
+import threading
+from functools import wraps
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -43,6 +45,16 @@ successor they would be published as part of it.
 _BYTECODE_SUFFIXES = frozenset({".pyc", ".pyo"})
 
 
+def _serialized_mutation(method):
+    """Hold a workspace's reentrant write lock for one complete mutation."""
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._mutation_lock:
+            return method(self, *args, **kwargs)
+
+    return locked
+
+
 class WorkspaceError(Exception):
     """A file operation this workspace will not perform."""
 
@@ -53,6 +65,16 @@ class FileEntry:
 
     relative_path: str
     byte_size: int
+
+
+@dataclass(frozen=True)
+class TextEdit:
+    """One exact replacement in a transactional multi-file edit."""
+
+    relative_path: str
+    old_text: str
+    new_text: str
+    replace_all: bool = False
 
 
 @dataclass(frozen=True)
@@ -116,6 +138,9 @@ class Workspace:
 
         """
         self._root = root
+        # Sessions may dispatch independent tool calls concurrently. Serialize
+        # every mutation, including all stages of a transactional edit batch.
+        self._mutation_lock = threading.RLock()
 
     @property
     def root(self) -> Path:
@@ -332,6 +357,95 @@ class Workspace:
             ) from unwritable
         return count, written
 
+    def apply_text_edits(self, edits: Sequence[TextEdit]) -> tuple[int, int, int]:
+        """Validate and commit a batch of exact replacements as one transaction.
+
+        Edits are evaluated in order, so several replacements may safely target
+        the same file.  Every path, UTF-8 decode, and excerpt match is checked
+        before the first write.  If a later filesystem write nevertheless
+        fails, already-written files are restored on a best-effort basis.
+
+        Returns:
+            Number of edit operations, total replacements, and resulting bytes
+            across the distinct files written.
+        """
+        if not edits:
+            raise WorkspaceError("At least one text edit is required.")
+
+        originals: dict[Path, str] = {}
+        updated: dict[Path, str] = {}
+        labels: dict[Path, str] = {}
+        replacement_count = 0
+        for index, edit in enumerate(edits, 1):
+            if not edit.old_text:
+                raise WorkspaceError(f"Edit {index} has empty old_text.")
+            path = self.resolve(edit.relative_path)
+            if not path.is_file():
+                raise WorkspaceError(
+                    f"Edit {index}: {edit.relative_path!r} is not a file in the workspace."
+                )
+            if path not in originals:
+                try:
+                    original = path.read_text(encoding="utf-8")
+                except (OSError, UnicodeError) as unreadable:
+                    raise WorkspaceError(
+                        f"Edit {index}: {edit.relative_path!r} could not be read as "
+                        f"UTF-8 text: {unreadable}"
+                    ) from unreadable
+                originals[path] = original
+                updated[path] = original
+                labels[path] = edit.relative_path
+
+            current = updated[path]
+            occurrences = current.count(edit.old_text)
+            if occurrences == 0:
+                raise WorkspaceError(
+                    f"Edit {index}: old_text was not found in {edit.relative_path!r}; "
+                    "the entire batch was left unchanged."
+                )
+            if occurrences > 1 and not edit.replace_all:
+                raise WorkspaceError(
+                    f"Edit {index}: old_text occurs {occurrences} times in "
+                    f"{edit.relative_path!r}; add context or set replace_all to true. "
+                    "The entire batch was left unchanged."
+                )
+            replacements = occurrences if edit.replace_all else 1
+            updated[path] = current.replace(
+                edit.old_text, edit.new_text, -1 if edit.replace_all else 1
+            )
+            replacement_count += replacements
+
+        # Encoding is also a preflight operation.  In particular this catches
+        # lone surrogates in model-produced JSON before any destination changes.
+        try:
+            encoded = {path: text.encode("utf-8") for path, text in updated.items()}
+        except UnicodeError as invalid:
+            raise WorkspaceError(
+                f"An edit result could not be encoded as UTF-8: {invalid}; "
+                "the entire batch was left unchanged."
+            ) from invalid
+
+        written: list[Path] = []
+        try:
+            for path, content in encoded.items():
+                _replace_text_atomically(path, content)
+                written.append(path)
+        except (OSError, WorkspaceError) as unwritable:
+            rollback_errors: list[str] = []
+            for path in reversed(written):
+                try:
+                    _replace_text_atomically(path, originals[path].encode("utf-8"))
+                except (OSError, WorkspaceError) as rollback_error:
+                    rollback_errors.append(f"{labels[path]!r}: {rollback_error}")
+            detail = (
+                f" Rollback also failed for {', '.join(rollback_errors)}."
+                if rollback_errors
+                else " Previously written files were restored."
+            )
+            raise WorkspaceError(f"The edit batch could not be committed: {unwritable}.{detail}") from unwritable
+
+        return len(edits), replacement_count, sum(map(len, encoded.values()))
+
     def search_text(
         self,
         query: str,
@@ -407,6 +521,7 @@ class Workspace:
                 break
         return SearchReport(tuple(matches), files_searched, bytes_searched, truncated)
 
+    @_serialized_mutation
     def write_text(self, relative_path: str, content: str) -> int:
         """Write one file, creating the directories it needs."""
         path = self.resolve(relative_path)
