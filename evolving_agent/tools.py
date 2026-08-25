@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from evolving_agent.commands import CommandRunner
-from evolving_agent.web import WebFetchError, fetch_url
+from evolving_agent.web import WebFetchError, fetch_url, web_search
 from evolving_agent.workspace import Workspace, WorkspaceError
 
 _MAX_LISTING_CHARACTERS = 8_000
@@ -82,6 +82,40 @@ class WorkspaceTools:
                             "type": "boolean",
                             "description": "Whether letter case must match.",
                             "default": True,
+                        },
+                    },
+                    "required": ["query"],
+                },
+            ),
+            ToolDefinition(
+                name="web_search",
+                description=(
+                    "Search the public web for current sources. Returns concise titles, "
+                    "URLs, and snippets; use fetch_url to read promising results. "
+                    "Network access only works when the deployment grants it."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 500,
+                            "description": "Search terms or a focused research question.",
+                        },
+                        "max_results": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 10,
+                            "description": "Maximum results to return; defaults to 8.",
+                            "default": 8,
+                        },
+                        "timeout_seconds": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 60,
+                            "description": "Per-request timeout; defaults to 20 seconds.",
+                            "default": 20,
                         },
                     },
                     "required": ["query"],
@@ -254,6 +288,7 @@ class WorkspaceTools:
         handlers = {
             "list_files": self._list_files,
             "search_files": self._search_files,
+            "web_search": self._web_search,
             "fetch_url": self._fetch_url,
             "read_file": self._read_file,
             "write_file": self._write_file,
@@ -314,6 +349,23 @@ class WorkspaceTools:
             + "]"
         )
         lines.append(summary)
+        return "\n".join(lines)
+
+    def _web_search(self, arguments: Mapping[str, Any]) -> str:
+        """Discover current public sources; callers can fetch promising results."""
+        query = _text_argument(arguments, "query")
+        maximum = _optional_positive_integer(arguments, "max_results", maximum=10)
+        timeout = _optional_positive_integer(arguments, "timeout_seconds", maximum=60)
+        results = web_search(
+            query,
+            max_results=maximum if maximum is not None else 8,
+            timeout_seconds=timeout if timeout is not None else 20,
+        )
+        lines = [f"Search results for: {query.strip()}"]
+        for index, result in enumerate(results, 1):
+            lines.extend((f"{index}. {result.title[:500]}", f"   URL: {result.url}"))
+            if result.snippet:
+                lines.append(f"   {result.snippet[:1000]}")
         return "\n".join(lines)
 
     def _fetch_url(self, arguments: Mapping[str, Any]) -> str:

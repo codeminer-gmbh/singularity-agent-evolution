@@ -39,7 +39,9 @@ than being dropped.  Dropping one would leave an invalid provider turn in the
 history; reporting the refusal lets the model regroup on the next exchange.
 """
 _MAX_PARALLEL_READS = 8
-_READ_ONLY_TOOLS = frozenset({"list_files", "search_files", "fetch_url", "read_file"})
+_READ_ONLY_TOOLS = frozenset(
+    {"list_files", "search_files", "web_search", "fetch_url", "read_file"}
+)
 """Tools whose calls may safely overlap when a provider requests a batch.
 
 A whole batch must be read-only before it is parallelized.  This deliberately

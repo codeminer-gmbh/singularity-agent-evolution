@@ -7,11 +7,13 @@ predictable in time and size and turns HTML into model-friendly text.
 
 from __future__ import annotations
 
+import base64
 import re
 import socket
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qs, quote_plus, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 _MAX_DOWNLOAD_BYTES = 2_000_000
@@ -233,3 +235,151 @@ def fetch_url(
     if redirects.destinations:
         metadata.append(f"Redirects: {len(redirects.destinations)} redirect(s)")
     return "\n".join(metadata) + "\n\n" + body
+
+
+@dataclass(frozen=True)
+class SearchResult:
+    """One concise result extracted from a public search response."""
+
+    title: str
+    url: str
+    snippet: str
+
+
+class _BingResults(HTMLParser):
+    """Extract organic results without depending on a browser or JavaScript."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: list[SearchResult] = []
+        self._active = False
+        self._in_heading = False
+        self._in_title_link = False
+        self._in_snippet = False
+        self._title_parts: list[str] = []
+        self._snippet_parts: list[str] = []
+        self._url = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
+        classes = set((values.get("class") or "").split())
+        if not self._active and tag == "li" and "b_algo" in classes:
+            self._active = True
+            self._title_parts = []
+            self._snippet_parts = []
+            self._url = ""
+            return
+        if not self._active:
+            return
+        if tag == "h2":
+            self._in_heading = True
+        elif tag == "a" and self._in_heading and not self._url:
+            href = values.get("href")
+            if href:
+                self._url = href
+                self._in_title_link = True
+        elif tag == "p" and self._title_parts and not self._snippet_parts:
+            self._in_snippet = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if not self._active:
+            return
+        if tag == "a":
+            self._in_title_link = False
+        elif tag == "h2":
+            self._in_heading = False
+            self._in_title_link = False
+        elif tag == "p":
+            self._in_snippet = False
+        elif tag == "li":
+            if self._url and self._title_parts:
+                title = re.sub(r"\s+", " ", "".join(self._title_parts)).strip()
+                snippet = re.sub(r"\s+", " ", "".join(self._snippet_parts)).strip()
+                self.results.append(SearchResult(title, _direct_bing_url(self._url), snippet))
+            self._active = False
+            self._in_heading = False
+            self._in_title_link = False
+            self._in_snippet = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title_link:
+            self._title_parts.append(data)
+        elif self._in_snippet:
+            self._snippet_parts.append(data)
+
+
+def _direct_bing_url(url: str) -> str:
+    """Decode Bing's documented-in-HTML `u=a1<base64>` redirect when possible."""
+    try:
+        parsed = urlsplit(url)
+        encoded = parse_qs(parsed.query).get("u", [""])[0]
+        if parsed.hostname and parsed.hostname.endswith("bing.com") and encoded.startswith("a1"):
+            payload = encoded[2:]
+            payload += "=" * (-len(payload) % 4)
+            direct = base64.urlsafe_b64decode(payload).decode("utf-8")
+            _validate_url(direct)
+            return direct
+    except (ValueError, UnicodeError):
+        pass
+    return url
+
+
+def web_search(
+    query: str,
+    *,
+    max_results: int = 8,
+    timeout_seconds: int = 20,
+) -> tuple[SearchResult, ...]:
+    """Search the public web and return bounded titles, direct URLs, and snippets.
+
+    Search is deliberately separate from :func:`fetch_url`: discovery and reading
+    are different operations, and callers can fetch only the promising results.
+    The public backend may refuse automated traffic; that is reported as a normal
+    tool failure rather than returning a challenge page as if it were evidence.
+    """
+    if not isinstance(query, str) or not query.strip() or len(query) > 500:
+        raise WebFetchError("query must be a non-blank string no longer than 500 characters")
+    if isinstance(max_results, bool) or not isinstance(max_results, int) or not 1 <= max_results <= 10:
+        raise WebFetchError("max_results must be an integer between 1 and 10")
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or not 1 <= timeout_seconds <= 60:
+        raise WebFetchError("timeout_seconds must be an integer between 1 and 60")
+
+    url = "https://www.bing.com/search?q=" + quote_plus(query.strip()) + "&setlang=en-US&cc=US"
+    redirects = _Redirects()
+    request = Request(url, headers={
+        "User-Agent": _USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "en-US,en;q=0.8",
+    })
+    try:
+        with build_opener(redirects).open(request, timeout=timeout_seconds) as response:
+            content_type = response.headers.get_content_type().lower()
+            data = response.read(_MAX_DOWNLOAD_BYTES + 1)
+            if len(data) > _MAX_DOWNLOAD_BYTES:
+                raise WebFetchError("search response exceeded the download limit")
+            if not _is_html(content_type, data):
+                raise WebFetchError("search backend returned a non-HTML response")
+            charset = response.headers.get_content_charset() or "utf-8"
+            try:
+                decoded = data.decode(charset, errors="replace")
+            except LookupError:
+                decoded = data.decode("utf-8", errors="replace")
+    except WebFetchError:
+        raise
+    except HTTPError as exc:
+        raise WebFetchError(f"search backend returned HTTP {exc.code}: {exc.reason}") from exc
+    except (URLError, TimeoutError, socket.timeout, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise WebFetchError(f"could not reach search backend: {reason}") from exc
+
+    parser = _BingResults()
+    try:
+        parser.feed(decoded)
+        parser.close()
+    except Exception as exc:
+        raise WebFetchError(f"could not parse search results: {exc}") from exc
+    if not parser.results:
+        raise WebFetchError(
+            "search backend returned no recognizable results (it may be blocking automated traffic)"
+        )
+    return tuple(parser.results[:max_results])

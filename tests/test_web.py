@@ -8,12 +8,26 @@ from unittest.mock import patch
 
 from evolving_agent.commands import CommandRunner
 from evolving_agent.tools import ToolFailureError, WorkspaceTools
-from evolving_agent.web import WebFetchError, fetch_url
+from evolving_agent.web import SearchResult, WebFetchError, fetch_url, web_search
 from evolving_agent.workspace import Workspace
 
 
 class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
+        if self.path.startswith("/search?"):
+            body = b"""<html><body>
+                <a class='result__a' href='//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fguide&amp;x=1'>Example &amp; Guide</a>
+                <a class='result__snippet'>A useful <b>current</b> reference.</a>
+                <a class='result__a' href='https://direct.example/news'>Direct news</a>
+                <div class='result__snippet'>Latest details.</div>
+                <a class='result__a' href='javascript:bad'>Bad</a>
+            </body></html>"""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/redirect":
             self.send_response(302)
             self.send_header("Location", "/page")
@@ -75,7 +89,64 @@ class FetchUrlTests(unittest.TestCase):
             fetch_url(self.base, timeout_seconds=True)  # type: ignore[arg-type]
 
 
+class WebSearchTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base = f"http://127.0.0.1:{cls.server.server_port}"
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=2)
+
+    def test_parses_results_and_decodes_redirect_targets(self) -> None:
+        endpoint = self.base + "/search"
+        with patch("evolving_agent.web._SEARCH_ENDPOINT", endpoint):
+            results = web_search("release notes", max_results=5)
+        self.assertEqual(
+            [
+                SearchResult(
+                    title="Example & Guide",
+                    url="https://example.com/guide",
+                    snippet="A useful current reference.",
+                ),
+                SearchResult(
+                    title="Direct news",
+                    url="https://direct.example/news",
+                    snippet="Latest details.",
+                ),
+            ],
+            results,
+        )
+
+    def test_rejects_invalid_arguments(self) -> None:
+        for query in ("", " ", "x" * 501):
+            with self.subTest(query=query[:10]), self.assertRaises(WebFetchError):
+                web_search(query)
+        with self.assertRaises(WebFetchError):
+            web_search("valid", max_results=True)  # type: ignore[arg-type]
+
+
 class FetchToolTests(unittest.TestCase):
+    def test_search_tool_is_published_formats_results_and_translates_failures(self) -> None:
+        workspace = Workspace(Path("."))
+        tools = WorkspaceTools(workspace, CommandRunner(Path(".")))
+        definition = next(item for item in tools.definitions() if item.name == "web_search")
+        self.assertEqual(["query"], definition.input_schema["required"])
+        result = SearchResult("Title", "https://example.com", "Snippet")
+        with patch("evolving_agent.tools.web_search", return_value=[result]) as mocked:
+            output = tools.call("web_search", {"query": "topic", "max_results": 3})
+        mocked.assert_called_once_with("topic", max_results=3, timeout_seconds=20)
+        self.assertIn("1. Title", output)
+        self.assertIn("URL: https://example.com", output)
+        with patch("evolving_agent.tools.web_search", side_effect=WebFetchError("offline")):
+            with self.assertRaisesRegex(ToolFailureError, "offline"):
+                tools.call("web_search", {"query": "topic"})
+
     def test_tool_is_published_and_translates_failures(self) -> None:
         workspace = Workspace(Path("."))
         tools = WorkspaceTools(workspace, CommandRunner(Path(".")))
