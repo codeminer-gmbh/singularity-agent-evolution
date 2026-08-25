@@ -41,7 +41,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # successor that wants different ones changes them.
 ENV AGENT_SOURCE_ROOT=/opt/evolving-agent \
     AGENT_WORKSPACE=/workspace \
-    OPENAI_MODEL=gpt-5.6-terra \
+    OPENAI_MODEL=sol \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 

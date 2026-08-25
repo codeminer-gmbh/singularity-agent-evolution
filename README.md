@@ -21,6 +21,22 @@ its own model output and trims history when necessary. The implementation is
 container-portable and does not depend on the orchestrator that normally runs
 it.
 
+## Evolving decisively
+
+An improvement run should pursue the largest *validated* gain that fits its
+budget, not optimize for the smallest diff. First map the relevant workflow and
+find the limiting decision, feedback loop, or missing capability. Then prefer
+an end-to-end feature or a coherent change to the underlying design over a
+cosmetic adjustment to the nearest symptom. A multi-module change is welcome
+when it materially improves how the agent performs on unfamiliar tasks.
+
+Ambition is not permission to gamble with the successor. Keep the runtime
+contract intact, avoid speculative dependencies and untestable abstractions,
+and validate the critical path after the change. The goal is a noticeable new
+capability or a meaningful removal of a limitation—not churn that merely looks
+busy. `evolving_agent/prompts.py` carries this operating stance into each
+improvement session.
+
 ## Passing knowledge forward
 
 Use a `memories/` directory for durable notes that future iterations should
@@ -70,7 +86,7 @@ AGENT_WORKSPACE=/tmp/agent-scratch python main.py
 | `AGENT_SOURCE_ROOT` | Source copied into an empty improvement workspace |
 | `OPENAI_API_KEY`    | Endpoint credential, when required                |
 | `OPENAI_BASE_URL`   | Responses-compatible endpoint                     |
-| `OPENAI_MODEL`      | Model name (default `gpt-5.6-terra`)              |
+| `OPENAI_MODEL`      | Model name (default `sol`)                       |
 
 The endpoint must implement `/v1/responses` and function tools. Dependencies
 are pinned in `requirements.txt`; runtime budgets live in

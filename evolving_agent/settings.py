@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-_DEFAULT_MODEL_NAME = "gpt-5.6-terra"
+_DEFAULT_MODEL_NAME = "sol"
 _DEFAULT_WORKSPACE = "/workspace"
 _DEFAULT_SOURCE_ROOT = "/opt/evolving-agent"
 
