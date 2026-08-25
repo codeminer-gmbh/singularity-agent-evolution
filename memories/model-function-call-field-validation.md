@@ -1,0 +1,1 @@
+Validate function-call `call_id`, `name`, and `arguments` at the model boundary before session logic uses them. Keep arguments as raw strings (including invalid JSON) so the session can return a corrective tool observation, but reject non-string fields as an unavailable/malformed model reply rather than allowing logging or tool-result construction to crash.
