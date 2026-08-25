@@ -1,0 +1,1 @@
+Python's `json.loads` accepts non-standard `NaN` and `Infinity`. Tool arguments cross a JSON/MCP boundary, so reject non-finite floats in `session._arguments` and return a recoverable tool-result error rather than passing ambiguous values to a tool. Use iterative traversal so validation itself does not recurse on deeply nested decoded data.

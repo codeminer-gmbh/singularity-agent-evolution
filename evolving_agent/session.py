@@ -23,6 +23,7 @@ in improvement mode that work is in the workspace and is kept.
 
 import json
 import logging
+import math
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -300,7 +301,32 @@ def _arguments(raw: str) -> dict[str, Any] | str:
         return f"the arguments are not valid JSON ({malformed}); send them again"
     if not isinstance(parsed, dict):
         return "the arguments must be a JSON object; send them again"
+    if not _json_finite(parsed):
+        # Python's decoder deliberately accepts the JavaScript extensions NaN
+        # and Infinity.  Function-call arguments nevertheless cross a JSON
+        # protocol boundary, where those values have no portable meaning (and
+        # some adapters serialize them differently).  Treat them as malformed
+        # model input before a tool sees a surprising float.
+        return "the arguments must contain only finite JSON numbers; send them again"
     return parsed
+
+
+def _json_finite(value: Any) -> bool:
+    """Return whether a decoded JSON value contains no NaN or infinity.
+
+    This is iterative so an unusually deep, but decoder-accepted, object does
+    not turn recovery from malformed arguments into another RecursionError.
+    """
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, float) and not math.isfinite(current):
+            return False
+        if isinstance(current, dict):
+            pending.extend(current.values())
+        elif isinstance(current, list):
+            pending.extend(current)
+    return True
 
 
 def _recent(conversation: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
