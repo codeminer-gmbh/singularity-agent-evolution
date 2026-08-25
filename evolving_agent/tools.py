@@ -228,6 +228,47 @@ class WorkspaceTools:
                 },
             ),
             ToolDefinition(
+                name="edit_files",
+                description=(
+                    "Apply several guarded exact-text edits as one transaction. Edits "
+                    "are evaluated in order and may target the same or different files. "
+                    "Every edit is validated before writing; if any edit is stale or "
+                    "ambiguous, no file changes. Prefer this for coherent multi-file refactors."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "edits": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 50,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "path": {"type": "string"},
+                                    "old_text": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "description": "Exact current text to replace.",
+                                    },
+                                    "new_text": {
+                                        "type": "string",
+                                        "description": "Replacement text; may be empty.",
+                                    },
+                                    "replace_all": {
+                                        "type": "boolean",
+                                        "default": False,
+                                    },
+                                },
+                                "required": ["path", "old_text", "new_text"],
+                                "additionalProperties": False,
+                            },
+                        }
+                    },
+                    "required": ["edits"],
+                },
+            ),
+            ToolDefinition(
                 name="delete_path",
                 description="Remove one file or directory from the workspace.",
                 input_schema={
@@ -293,6 +334,7 @@ class WorkspaceTools:
             "read_file": self._read_file,
             "write_file": self._write_file,
             "edit_file": self._edit_file,
+            "edit_files": self._edit_files,
             "delete_path": self._delete_path,
             "run_command": self._run_command,
         }
@@ -407,6 +449,37 @@ class WorkspaceTools:
         return (
             f"Edited {path}: replaced {replacements} {noun}; "
             f"the file is now {written} bytes."
+        )
+
+    def _edit_files(self, arguments: Mapping[str, Any]) -> str:
+        """Validate and apply a bounded transaction of exact-text edits."""
+        supplied = arguments.get("edits")
+        if not isinstance(supplied, list) or not supplied:
+            raise ToolFailureError("'edits' must be a non-empty array.")
+        if len(supplied) > 50:
+            raise ToolFailureError("'edits' must contain no more than 50 entries.")
+
+        edits: list[tuple[str, str, str, bool]] = []
+        for index, item in enumerate(supplied, 1):
+            if not isinstance(item, Mapping):
+                raise ToolFailureError(f"Edit {index} must be an object.")
+            # Validate here rather than relying only on provider-side JSON
+            # Schema enforcement: MCP callers can invoke this adapter directly.
+            try:
+                path = _text_argument(item, "path")
+                old_text = _text_argument(item, "old_text")
+                new_text = _text_argument(item, "new_text", allow_empty=True)
+                replace_all = _boolean_argument(item, "replace_all", default=False)
+            except ToolFailureError as invalid:
+                raise ToolFailureError(f"Edit {index}: {invalid}") from invalid
+            edits.append((path, old_text, new_text, replace_all))
+
+        replacements, files, written = self._workspace.replace_texts(edits)
+        replacement_noun = "replacement" if replacements == 1 else "replacements"
+        file_noun = "file" if files == 1 else "files"
+        return (
+            f"Applied {replacements} {replacement_noun} to {files} {file_noun} "
+            f"as one transaction; resulting files total {written} bytes."
         )
 
     def _delete_path(self, arguments: Mapping[str, Any]) -> str:

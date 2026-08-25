@@ -332,6 +332,106 @@ class Workspace:
             ) from unwritable
         return count, written
 
+    def replace_texts(
+        self,
+        edits: list[tuple[str, str, str, bool]],
+    ) -> tuple[int, int, int]:
+        """Apply a guarded batch of exact-text edits as one transaction.
+
+        Edits are evaluated in order, so multiple entries may intentionally
+        transform the same file.  Every path and excerpt is validated and all
+        resulting UTF-8 content is staged before the first write.  If a later
+        file cannot be committed, already-written files are restored before
+        the failure is reported.  This gives model-generated multi-file
+        refactors an all-or-nothing boundary instead of leaving half an edit
+        behind when one excerpt is stale.
+
+        Args:
+            edits: ``(path, old_text, new_text, replace_all)`` operations.
+
+        Returns:
+            Total replacements, number of distinct files, and total resulting
+            bytes across those files.
+
+        Raises:
+            WorkspaceError: If the batch is empty, any edit is invalid, or the
+                transaction cannot be committed and restored safely.
+        """
+        if not edits:
+            raise WorkspaceError("At least one edit is required.")
+
+        # Dict insertion order is the commit order and makes repeated edits to
+        # one file a single physical replacement.
+        originals: dict[Path, bytes] = {}
+        staged: dict[Path, str] = {}
+        labels: dict[Path, str] = {}
+        total_replacements = 0
+        for relative_path, old_text, new_text, replace_all in edits:
+            if not old_text:
+                raise WorkspaceError("The text to replace must not be empty.")
+            path = self.resolve(relative_path)
+            if path not in staged:
+                if not path.is_file():
+                    raise WorkspaceError(
+                        f"{relative_path!r} is not a file in the workspace."
+                    )
+                try:
+                    raw = path.read_bytes()
+                    current = raw.decode("utf-8")
+                except (OSError, UnicodeError) as unreadable:
+                    raise WorkspaceError(
+                        f"{relative_path!r} could not be read as UTF-8 text: {unreadable}"
+                    ) from unreadable
+                originals[path] = raw
+                staged[path] = current
+                labels[path] = relative_path
+
+            current = staged[path]
+            occurrences = current.count(old_text)
+            if occurrences == 0:
+                raise WorkspaceError(
+                    f"The requested old text was not found in {relative_path!r}; "
+                    "no files were changed. Read the current file and retry with an exact excerpt."
+                )
+            if occurrences > 1 and not replace_all:
+                raise WorkspaceError(
+                    f"The requested old text occurs {occurrences} times in {relative_path!r}; "
+                    "no files were changed. Include more context or set replace_all to true."
+                )
+            count = occurrences if replace_all else 1
+            staged[path] = current.replace(old_text, new_text, -1 if replace_all else 1)
+            total_replacements += count
+
+        try:
+            encoded = {path: content.encode("utf-8") for path, content in staged.items()}
+        except UnicodeEncodeError as unencodable:
+            raise WorkspaceError(
+                f"The edited content could not be encoded as UTF-8: {unencodable}"
+            ) from unencodable
+
+        committed: list[Path] = []
+        try:
+            for path, content in encoded.items():
+                _replace_text_atomically(path, content)
+                committed.append(path)
+        except OSError as unwritable:
+            restoration_failures: list[str] = []
+            for path in reversed(committed):
+                try:
+                    _replace_text_atomically(path, originals[path])
+                except OSError as unrestored:
+                    restoration_failures.append(f"{labels[path]!r}: {unrestored}")
+            if restoration_failures:
+                detail = "; ".join(restoration_failures)
+                raise WorkspaceError(
+                    f"The edit batch failed ({unwritable}) and rollback was incomplete: {detail}"
+                ) from unwritable
+            raise WorkspaceError(
+                f"The edit batch could not be committed ({unwritable}); all files were restored."
+            ) from unwritable
+
+        return total_replacements, len(encoded), sum(map(len, encoded.values()))
+
     def search_text(
         self,
         query: str,

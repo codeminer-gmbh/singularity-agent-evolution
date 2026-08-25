@@ -20,6 +20,8 @@ _MAX_DOWNLOAD_BYTES = 2_000_000
 _DEFAULT_CHARACTERS = 20_000
 _MAX_REDIRECTS = 5
 _USER_AGENT = "EvolvingAgent/1.0 (bounded text fetcher)"
+_SEARCH_ENDPOINT = "https://www.bing.com/search"
+"""Default public search endpoint; a module constant also permits offline testing."""
 _TEXT_TYPES = (
     "application/json",
     "application/ld+json",
@@ -324,12 +326,85 @@ def _direct_bing_url(url: str) -> str:
     return url
 
 
+class _DuckDuckGoResults(HTMLParser):
+    """Extract the lightweight DuckDuckGo result markup used by some mirrors.
+
+    Bing is the configured backend, but accepting this common markup makes the
+    parser tolerant of proxies, test endpoints, and future backend fallback.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: list[SearchResult] = []
+        self._title_parts: list[str] = []
+        self._snippet_parts: list[str] = []
+        self._url = ""
+        self._in_title = False
+        self._in_snippet = False
+
+    def _finish_result(self) -> None:
+        title = re.sub(r"\s+", " ", "".join(self._title_parts)).strip()
+        snippet = re.sub(r"\s+", " ", "".join(self._snippet_parts)).strip()
+        if title and self._url:
+            try:
+                url = _direct_duckduckgo_url(self._url)
+                _validate_url(url)
+            except WebFetchError:
+                pass
+            else:
+                self.results.append(SearchResult(title, url, snippet))
+        self._title_parts = []
+        self._snippet_parts = []
+        self._url = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
+        classes = set((values.get("class") or "").split())
+        if tag == "a" and "result__a" in classes:
+            self._finish_result()
+            self._url = values.get("href") or ""
+            self._in_title = True
+        elif "result__snippet" in classes and self._url:
+            self._in_snippet = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a":
+            self._in_title = False
+            self._in_snippet = False
+        elif tag in {"div", "span"}:
+            self._in_snippet = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self._title_parts.append(data)
+        elif self._in_snippet:
+            self._snippet_parts.append(data)
+
+    def close(self) -> None:
+        super().close()
+        self._finish_result()
+
+
+def _direct_duckduckgo_url(url: str) -> str:
+    if url.startswith("//"):
+        url = "https:" + url
+    try:
+        parsed = urlsplit(url)
+        target = parse_qs(parsed.query).get("uddg", [""])[0]
+        if parsed.hostname and parsed.hostname.endswith("duckduckgo.com") and target:
+            _validate_url(target)
+            return target
+    except (ValueError, UnicodeError, WebFetchError):
+        pass
+    return url
+
+
 def web_search(
     query: str,
     *,
     max_results: int = 8,
     timeout_seconds: int = 20,
-) -> tuple[SearchResult, ...]:
+) -> list[SearchResult]:
     """Search the public web and return bounded titles, direct URLs, and snippets.
 
     Search is deliberately separate from :func:`fetch_url`: discovery and reading
@@ -344,7 +419,8 @@ def web_search(
     if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or not 1 <= timeout_seconds <= 60:
         raise WebFetchError("timeout_seconds must be an integer between 1 and 60")
 
-    url = "https://www.bing.com/search?q=" + quote_plus(query.strip()) + "&setlang=en-US&cc=US"
+    separator = "&" if "?" in _SEARCH_ENDPOINT else "?"
+    url = _SEARCH_ENDPOINT + separator + "q=" + quote_plus(query.strip()) + "&setlang=en-US&cc=US"
     redirects = _Redirects()
     request = Request(url, headers={
         "User-Agent": _USER_AGENT,
@@ -372,14 +448,20 @@ def web_search(
         reason = getattr(exc, "reason", exc)
         raise WebFetchError(f"could not reach search backend: {reason}") from exc
 
-    parser = _BingResults()
     try:
-        parser.feed(decoded)
-        parser.close()
+        bing_parser = _BingResults()
+        bing_parser.feed(decoded)
+        bing_parser.close()
+        results = bing_parser.results
+        if not results:
+            duck_parser = _DuckDuckGoResults()
+            duck_parser.feed(decoded)
+            duck_parser.close()
+            results = duck_parser.results
     except Exception as exc:
         raise WebFetchError(f"could not parse search results: {exc}") from exc
-    if not parser.results:
+    if not results:
         raise WebFetchError(
             "search backend returned no recognizable results (it may be blocking automated traffic)"
         )
-    return tuple(parser.results[:max_results])
+    return results[:max_results]
