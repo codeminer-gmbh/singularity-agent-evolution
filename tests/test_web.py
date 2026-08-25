@@ -123,6 +123,34 @@ class WebSearchTests(unittest.TestCase):
             results,
         )
 
+    def test_falls_back_to_bing_when_primary_backend_fails(self) -> None:
+        bing = """<html>
+            <li class='b_algo'><h2><a href='javascript:alert(1)'>Unsafe</a></h2>
+            <p>This non-HTTP result must be omitted.</p></li>
+            <li class='b_algo'><h2>
+            <a href='https://fallback.example/page'>Fallback result</a></h2>
+            <p>Found by the second backend.</p></li></html>"""
+        with patch(
+            "evolving_agent.web._fetch_search_page",
+            side_effect=[WebFetchError("blocked"), bing],
+        ) as fetch:
+            results = web_search("resilient search")
+        self.assertEqual(
+            [SearchResult("Fallback result", "https://fallback.example/page", "Found by the second backend.")],
+            results,
+        )
+        self.assertEqual(2, fetch.call_count)
+        self.assertIn("duckduckgo", fetch.call_args_list[0].args[0])
+        self.assertIn("bing.com", fetch.call_args_list[1].args[0])
+
+    def test_reports_each_backend_failure(self) -> None:
+        with patch(
+            "evolving_agent.web._fetch_search_page",
+            side_effect=[WebFetchError("primary blocked"), WebFetchError("fallback offline")],
+        ):
+            with self.assertRaisesRegex(WebFetchError, "DuckDuckGo: primary blocked.*Bing: fallback offline"):
+                web_search("unavailable")
+
     def test_rejects_invalid_arguments(self) -> None:
         for query in ("", " ", "x" * 501):
             with self.subTest(query=query[:10]), self.assertRaises(WebFetchError):
