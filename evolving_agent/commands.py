@@ -29,6 +29,9 @@ _MAX_OUTPUT_CHARACTERS = 8_000
 _SHUTDOWN_SECONDS = 5
 """How long a stopped command is given to let go of its output pipes."""
 
+_PIPE_CLOSE_GRACE_SECONDS = 0.25
+"""How long an exited parent gets before inherited pipe owners are stopped."""
+
 _READ_CHUNK_CHARACTERS = 8_192
 """A pipe read is deliberately small: command output is not trusted input."""
 
@@ -104,10 +107,10 @@ class CommandRunner:
     ) -> CommandResult:
         """Run one command to completion or to its bound.
 
-        Output is drained while the child runs, but only the configured prefix
-        is retained.  ``Popen.communicate`` is intentionally not used: it
-        buffers an unlimited stream before this class can truncate it, allowing
-        a noisy test or build command to exhaust the agent's memory.
+        Output is drained while the child runs, but only bounded head and tail
+        context is retained.  ``Popen.communicate`` is intentionally not used:
+        it buffers an unlimited stream before this class can truncate it,
+        allowing a noisy test or build command to exhaust the agent's memory.
 
         Args:
             command: The program and its arguments. It is passed to the
@@ -163,22 +166,43 @@ class CommandRunner:
             cleanup_until = time.monotonic() + self._cleanup_seconds()
             _stop_process_group(started)
             _wait_for_exit(started, _remaining_until(cleanup_until))
+        drains = (stdout, stderr)
+        pipes_held_open = False
         # A normally exited parent can leave a background child holding a pipe.
-        # It is no different to a timeout from the agent's point of view: do
-        # not wait forever for output that can never be useful.
+        # Give ordinary readers a scheduling grace, then stop the whole group
+        # *before* spending the cleanup allowance.  Waiting the full allowance
+        # first would leave no time to observe EOF after killing the pipe owner.
         if cleanup_until is None:
             cleanup_until = time.monotonic() + self._cleanup_seconds()
-        if not _join_drains((stdout, stderr), _remaining_until(cleanup_until)):
+            grace = min(
+                _PIPE_CLOSE_GRACE_SECONDS, _remaining_until(cleanup_until)
+            )
+            drains_closed = _join_drains(drains, grace)
+            pipes_held_open = not drains_closed
+        else:
+            drains_closed = _join_drains(
+                drains, _remaining_until(cleanup_until)
+            )
+        if not drains_closed:
             timed_out = True
             _stop_process_group(started)
-            _join_drains((stdout, stderr), _remaining_until(cleanup_until))
+            _join_drains(drains, _remaining_until(cleanup_until))
         captured_stdout = stdout.text()
         captured_stderr = stderr.text()
         if timed_out:
-            captured_stderr = _overran_text(limit, captured_stderr)
+            explanation = (
+                "The program exited, but something it started kept its output "
+                "pipes open and was stopped."
+                if pipes_held_open
+                else f"The command did not finish within {limit} seconds and "
+                "was stopped, along with anything it had started."
+            )
+            captured_stderr = self._bounded(
+                _stopped_text(explanation, captured_stderr)
+            )
         return CommandResult(
             argv, None if timed_out else started.returncode,
-            captured_stdout, self._bounded(captured_stderr), timed_out,
+            captured_stdout, captured_stderr, timed_out,
         )
 
     def _bounded_timeout(self, timeout_seconds: int | None) -> int | None:
@@ -201,14 +225,23 @@ class CommandRunner:
 
 
 class _StreamDrain:
-    """Drain one subprocess pipe without retaining its unbounded contents."""
+    """Drain a subprocess pipe while retaining useful context at both ends.
+
+    Tracebacks, compiler summaries, and failing test names conventionally appear
+    at the end of a long stream. Keeping only a prefix made exactly the commands
+    intended to diagnose failures least useful, so bounded capture reserves half
+    its budget for a rolling tail.
+    """
 
     def __init__(self, stream: TextIO, limit: int) -> None:
         self._stream = stream
         self._limit = limit
-        self._parts: list[str] = []
-        self._length = 0
-        self._truncated = False
+        self._head_limit = (limit + 1) // 2
+        self._tail_limit = limit - self._head_limit
+        self._head: list[str] = []
+        self._head_length = 0
+        self._tail = ""
+        self._total_length = 0
         # ``TextIOWrapper.read(n)`` can wait for all n characters.  Read from
         # its buffered binary stream instead: a parent may have printed useful
         # output and exited while a descendant still holds the pipe open.
@@ -223,10 +256,11 @@ class _StreamDrain:
         return not self._thread.is_alive()
 
     def text(self) -> str:
-        text = "".join(self._parts)
-        if not self._truncated:
-            return text
-        return f"{text}\n... [truncated at {self._limit} characters]"
+        head = "".join(self._head)
+        if self._total_length <= self._limit:
+            return head + self._tail
+        omitted = self._total_length - len(head) - len(self._tail)
+        return f"{head}\n... [{omitted} characters omitted] ...\n{self._tail}"
 
     def _read(self) -> None:
         binary_stream = self._stream.buffer
@@ -235,14 +269,18 @@ class _StreamDrain:
         self._keep(self._decoder.decode(b"", final=True))
 
     def _keep(self, chunk: str) -> None:
-        """Keep this decoded chunk's prefix while continuing to drain it."""
-        remaining = self._limit - self._length
-        if remaining > 0:
-            kept = chunk[:remaining]
-            self._parts.append(kept)
-            self._length += len(kept)
-        if len(chunk) > remaining:
-            self._truncated = True
+        """Keep a bounded head and rolling tail while continuing to drain."""
+        if not chunk:
+            return
+        self._total_length += len(chunk)
+        remaining_head = self._head_limit - self._head_length
+        if remaining_head > 0:
+            kept = chunk[:remaining_head]
+            self._head.append(kept)
+            self._head_length += len(kept)
+            chunk = chunk[len(kept):]
+        if chunk and self._tail_limit:
+            self._tail = (self._tail + chunk)[-self._tail_limit:]
 
 
 def _remaining_until(until: float) -> float:
@@ -271,9 +309,14 @@ def _join_drains(drains: Sequence[_StreamDrain], timeout: float) -> bool:
 
 
 def _bounded_text(stream: str, limit: int) -> str:
+    """Bound already-materialized text without discarding its diagnostic tail."""
     if len(stream) <= limit:
         return stream
-    return f"{stream[:limit]}\n... [truncated at {limit} characters]"
+    head_length = (limit + 1) // 2
+    tail_length = limit - head_length
+    tail = stream[-tail_length:] if tail_length else ""
+    omitted = len(stream) - head_length - tail_length
+    return f"{stream[:head_length]}\n... [{omitted} characters omitted] ...\n{tail}"
 
 
 def _require_argv(command: Sequence[str]) -> tuple[str, ...]:
@@ -304,8 +347,11 @@ def _stop_process_group(started: "subprocess.Popen[str]") -> None:
             pass
 
 
-def _overran_text(limit: int, stderr: str) -> str:
-    """Return what is reported about a command that ran past its bound."""
-    explanation = f"The command did not finish within {limit} seconds and was stopped, along with anything it had started."
+def _stopped_text(explanation: str, stderr: str) -> str:
+    """Combine a stop explanation with bounded output captured before it."""
     printed = stderr.strip()
-    return explanation if not printed else f"{explanation}\nWhat it had printed before it was stopped:\n{printed}"
+    return (
+        explanation
+        if not printed
+        else f"{explanation}\nWhat it had printed before it was stopped:\n{printed}"
+    )

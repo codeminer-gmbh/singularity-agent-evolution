@@ -54,10 +54,33 @@ class WorkspaceTools:
             ToolDefinition(
                 name="list_files",
                 description=(
-                    "List every file in the workspace with its size in bytes. "
-                    "Takes no arguments."
+                    "List files with sizes. Large trees are paginated; use the returned "
+                    "next_offset to continue, or narrow path to a subtree."
                 ),
-                input_schema={"type": "object", "properties": {}, "required": []},
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "File or directory to list; defaults to the workspace.",
+                            "default": ".",
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Continuation offset returned by an earlier listing.",
+                            "default": 0,
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 500,
+                            "description": "Maximum file entries in this page.",
+                            "default": 200,
+                        },
+                    },
+                    "required": [],
+                },
             ),
             ToolDefinition(
                 name="search_files",
@@ -246,20 +269,37 @@ class WorkspaceTools:
             raise ToolFailureError(str(refused)) from refused
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
-        """Return the workspace's files, one per line, with their sizes."""
-        del arguments
-        entries = self._workspace.entries()
-        if not entries:
-            return "The workspace is empty."
-        listing = "\n".join(
-            f"{entry.relative_path} ({entry.byte_size} bytes)" for entry in entries
-        )
-        if len(listing) <= _MAX_LISTING_CHARACTERS:
-            return listing
-        return (
-            f"{listing[:_MAX_LISTING_CHARACTERS]}\n"
-            f"... [truncated at {_MAX_LISTING_CHARACTERS} characters]"
-        )
+        """Return a resumable page of workspace files and their sizes."""
+        path = arguments.get("path", ".")
+        if not isinstance(path, str) or not path.strip():
+            raise ToolFailureError("'path' must be a non-blank string when supplied.")
+        offset = _nonnegative_integer(arguments, "offset", default=0)
+        limit = _optional_positive_integer(arguments, "limit", maximum=500) or 200
+        report = self._workspace.listing(path, offset=offset, limit=limit)
+        if not report.entries:
+            return "The workspace is empty." if offset == 0 else f"No files at offset {offset}."
+
+        # A legal path can itself be long, so enforce the character budget at
+        # line boundaries and make the continuation cursor describe what was
+        # actually shown rather than what Workspace happened to fetch.
+        lines: list[str] = []
+        used = 0
+        for entry in report.entries:
+            line = f"{entry.relative_path} ({entry.byte_size} bytes)"
+            extra = len(line) + (1 if lines else 0)
+            if lines and used + extra > _MAX_LISTING_CHARACTERS:
+                break
+            lines.append(line)
+            used += extra
+        shown = len(lines)
+        more = report.has_more or shown < len(report.entries)
+        if more:
+            next_offset = offset + shown
+            lines.append(
+                f"[more files available; call list_files with path={path!r}, "
+                f"offset={next_offset}]"
+            )
+        return "\n".join(lines)
 
     def _search_files(self, arguments: Mapping[str, Any]) -> str:
         """Return bounded literal matches with source locations."""
@@ -375,6 +415,16 @@ def _text_argument(
         raise ToolFailureError(f"{name!r} is required and must be a string.")
     if not allow_empty and not value.strip():
         raise ToolFailureError(f"{name!r} must not be blank.")
+    return value
+
+
+def _nonnegative_integer(
+    arguments: Mapping[str, Any], key: str, *, default: int
+) -> int:
+    """Return a strict nonnegative integer option."""
+    value = arguments.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ToolFailureError(f"'{key}' must be a nonnegative integer when supplied.")
     return value
 
 
