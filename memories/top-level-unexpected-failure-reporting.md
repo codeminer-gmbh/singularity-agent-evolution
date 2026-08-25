@@ -1,0 +1,1 @@
+`main.main` has a final `except Exception` around mode execution. Keep it after the typed configuration/workspace cases: it logs the traceback to stderr and returns the documented failed-run status, preserving probe stdout as answer-only. Do not broaden it to `BaseException`, since signals and `KeyboardInterrupt` must still control the process normally.

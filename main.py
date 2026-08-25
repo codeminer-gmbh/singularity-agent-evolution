@@ -90,6 +90,16 @@ def main(argv: Sequence[str]) -> int:
     except WorkspaceError as unusable:
         _LOG.error("The workspace could not be used: %s", unusable)
         return _FAILED
+    except Exception:
+        # A library or a compatible model gateway can still violate an
+        # assumption outside the protocol errors normalized by the lower
+        # layers.  A traceback on stderr is useful evidence, but allowing it
+        # to escape changes the process result to an implementation-dependent
+        # status and, in probe mode, risks yielding no legible run outcome.
+        # Deliberately do not catch BaseException: signals and KeyboardInterrupt
+        # must retain their normal process-control semantics.
+        _LOG.exception("The run stopped because of an unexpected internal error.")
+        return _FAILED
     if report.answer:
         sys.stdout.write(f"{report.answer}\n")
         sys.stdout.flush()
