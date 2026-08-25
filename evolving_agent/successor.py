@@ -10,10 +10,11 @@ evaluators are for.
 """
 
 import ast
+from collections.abc import Mapping
 
 from evolving_agent.workspace import Workspace, WorkspaceError
 
-REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py", "requirements.txt")
+REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py", "requirements.txt", "RULES.md")
 """Build and runtime inputs that every iteration must retain at its root."""
 
 NONEMPTY_REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py")
@@ -27,7 +28,9 @@ _MAX_SCANNED_BYTES = 1_000_000
 _PYTHON_SUFFIX = ".py"
 
 
-def successor_problems(workspace: Workspace) -> tuple[str, ...]:
+def successor_problems(
+    workspace: Workspace, *, immutable_file_digests: Mapping[str, str] | None = None
+) -> tuple[str, ...]:
     """Return everything that stops this tree being a usable next iteration.
 
     The workspace's model-facing listing is intentionally capped, but this is
@@ -52,6 +55,18 @@ def successor_problems(workspace: Workspace) -> tuple[str, ...]:
         if present.get(required) == 0
     )
     problems.extend(_unparsable(workspace, path) for path in sorted(present))
+    for path, expected_digest in (immutable_file_digests or {}).items():
+        if path not in present:
+            # The ordinary required-file diagnostic above is clearer when this
+            # is RULES.md; do not issue a misleading comparison as well.
+            continue
+        try:
+            actual_digest = workspace.file_digest(path)
+        except WorkspaceError as unreadable:
+            problems.append(f"{path} could not be checked as immutable: {unreadable}")
+            continue
+        if actual_digest != expected_digest:
+            problems.append(f"{path} was changed but is immutable")
     return tuple(problem for problem in problems if problem)
 
 

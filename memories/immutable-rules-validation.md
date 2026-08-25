@@ -1,0 +1,1 @@
+Improvement validation now requires root RULES.md and compares its SHA-256 digest captured before model edits. This enforces the external rule that RULES.md is unchanged, not merely present. The comparison is at final publication validation; repair rounds still focus on general structural failures.

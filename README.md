@@ -3,7 +3,9 @@
 This is an intelligent agent with MCP tools and a writable workspace. In
 `improve` mode, the workspace contains its own source: the agent studies that
 source and leaves behind a more capable next iteration. In `probe` mode, it
-uses the same reasoning and tools to answer a question.
+uses the same reasoning and tools to answer a question. Before an improvement
+is published, the agent validates build inputs and Python syntax, and rejects a
+candidate that has altered the original `RULES.md` bytes.
 
 Start here whenever you work on this agent, then read [RULES.md](RULES.md).
 `RULES.md` is the immutable external contract every iteration must obey.

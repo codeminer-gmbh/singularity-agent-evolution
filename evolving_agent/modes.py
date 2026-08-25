@@ -82,8 +82,14 @@ def run_improvement(settings: AgentSettings) -> RunReport:
             backup = _backup_workspace(workspace, Path(temporary))
         started_from = workspace.digest()
         try:
+            # RULES.md is supplied by the system, not the model. Retain its
+            # content identity before editing so validation enforces
+            # "unchanged", rather than merely noticing a replacement file.
+            immutable_files = {"RULES.md": workspace.file_digest("RULES.md")}
             outcome, refusal = _improve(settings, workspace)
-            problems = successor_problems(workspace)
+            problems = successor_problems(
+                workspace, immutable_file_digests=immutable_files
+            )
             if problems:
                 return _restored(
                     settings,

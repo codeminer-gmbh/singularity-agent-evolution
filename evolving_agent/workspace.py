@@ -293,6 +293,26 @@ class Workspace:
                     f"{child.name!r} could not be removed: {undeletable}"
                 ) from undeletable
 
+    def file_digest(self, relative_path: str) -> str:
+        """Return a SHA-256 digest of one contained regular file.
+
+        Unlike :meth:`digest`, this is useful for an invariant whose exact
+        bytes must survive an editing run (for example the externally managed
+        rules).  The path is resolved through the normal containment check and
+        the content is streamed, rather than trusting a model-facing preview.
+        """
+        try:
+            path = self.resolve(relative_path)
+            digest = hashlib.sha256()
+            with path.open("rb") as source:
+                for block in iter(lambda: source.read(64 * 1024), b""):
+                    digest.update(block)
+            return digest.hexdigest()
+        except (OSError, WorkspaceError) as unreadable:
+            raise WorkspaceError(
+                f"{relative_path!r} could not be digested: {unreadable}"
+            ) from unreadable
+
     def digest(self) -> str:
         """Return a stable digest of every eligible source file."""
         digest = hashlib.sha256()
