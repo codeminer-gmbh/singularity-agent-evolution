@@ -250,6 +250,66 @@ class Workspace:
             copied += 1
         return copied
 
+    def replace_tree_from(self, source: Path) -> int:
+        """Replace this tree with a fully staged copy of ``source``.
+
+        Unlike ``clear`` followed by :meth:`copy_tree_from`, this never exposes
+        a partially copied source at the workspace path.  That matters when an
+        improvement must restore a rejected candidate: an I/O failure while
+        copying must leave either the candidate or the original source intact,
+        rather than an empty (and unbuildable) directory.
+
+        The staging directory and the short-lived holding directory are made
+        beside the workspace, so the renames stay on one filesystem.  A failed
+        final rename is rolled back when possible.
+        """
+        root = self._root.resolve()
+        parent = root.parent
+        try:
+            stage_path = Path(tempfile.mkdtemp(prefix=f".{root.name}.stage-", dir=parent))
+        except OSError as unstaged:
+            raise WorkspaceError(
+                f"Could not create a staging directory beside {self._root}: {unstaged}"
+            ) from unstaged
+
+        installed = False
+        holding: Path | None = None
+        try:
+            staged = Workspace(stage_path)
+            # The directory is already present, but retain the same invariant
+            # checks as every other workspace before writing into it.
+            staged.prepare()
+            copied = staged.copy_tree_from(source)
+
+            holding = Path(tempfile.mkdtemp(prefix=f".{root.name}.hold-", dir=parent))
+            previous = holding / "previous"
+            try:
+                os.replace(root, previous)
+                try:
+                    os.replace(stage_path, root)
+                    installed = True
+                except OSError:
+                    # The destination name is absent after the first rename.
+                    # Put the previous complete tree back before reporting the
+                    # failed replacement; preserving it is more important than
+                    # preserving the staged copy.
+                    os.replace(previous, root)
+                    raise
+            except OSError as unreplaced:
+                raise WorkspaceError(
+                    f"The workspace could not be replaced with the staged source: {unreplaced}"
+                ) from unreplaced
+            return copied
+        finally:
+            # Never remove stage_path after it became the live workspace.
+            if not installed:
+                shutil.rmtree(stage_path, ignore_errors=True)
+            # If rollback itself failed, ``previous`` is the only intact
+            # source tree left.  Leave the holding directory for recovery
+            # instead of silently deleting that last copy.
+            if holding is not None and (installed or not (holding / "previous").exists()):
+                shutil.rmtree(holding, ignore_errors=True)
+
     def clear(self) -> None:
         """Remove every eligible and ineligible child of the workspace root."""
         try:

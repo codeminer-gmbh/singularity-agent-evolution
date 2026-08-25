@@ -74,7 +74,7 @@ def run_improvement(settings: AgentSettings) -> RunReport:
     with tempfile.TemporaryDirectory(prefix="evolving-agent-backup-") as temporary:
         backup: Workspace | None = None
         if initialized_here:
-            copied = workspace.copy_tree_from(settings.source_root)
+            copied = workspace.replace_tree_from(settings.source_root)
             _LOG.info(
                 "Initialized the workspace with %s files of this agent's source.", copied
             )
@@ -261,11 +261,10 @@ def _restored(
     listed = "; ".join(problems)
     _LOG.error("The successor is not usable: %s", listed)
     try:
-        workspace.clear()
         source = settings.source_root if initialized_here else backup.root if backup else None
         if source is None:
             raise WorkspaceError("no backup of the original workspace is available")
-        restored = workspace.copy_tree_from(source)
+        restored = workspace.replace_tree_from(source)
     except WorkspaceError as unrestorable:
         return RunReport(
             succeeded=False,
