@@ -310,13 +310,44 @@ def _recent(conversation: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     each other, so a tail that opens on either half of a pair opens on something
     that refers to an item no longer there — which every provider rejects — and
     the halves are dropped until what is left starts with a turn of its own.
+
+    Cutting at an item boundary is not quite sufficient. A model response can
+    contain reasoning followed by several function calls, and the next items
+    are the results for all of those calls. If the cut happens between two
+    calls, that reasoning item makes the tail appear to start cleanly while its
+    first retained result can still refer to a dropped call. Remove such orphan
+    results as well; otherwise a long, productive session eventually sends an
+    invalid Responses history and loses the work it has already done.
     """
     if len(conversation) <= _HISTORY_LIMIT + 2:
         return [dict(item) for item in conversation]
     tail = list(conversation[-_HISTORY_LIMIT:])
     while tail and tail[0].get("type") in _CONTINUES_A_TURN:
         tail.pop(0)
-    return [dict(item) for item in (*conversation[:2], *tail)]
+    return [dict(item) for item in (*conversation[:2], *_paired_tail(tail))]
+
+
+def _paired_tail(tail: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Copy ``tail`` without tool results whose calls were trimmed away.
+
+    Calls are emitted before their outputs by :meth:`run`, so a result is safe
+    precisely when its nonempty string ``call_id`` has already appeared in the
+    retained tail. Unknown item types are copied unchanged: they belong to the
+    provider's response turn and this agent must not reinterpret them.
+    """
+    retained: list[dict[str, Any]] = []
+    call_ids: set[str] = set()
+    for item in tail:
+        kind = item.get("type")
+        call_id = item.get("call_id")
+        if kind == "function_call" and isinstance(call_id, str) and call_id:
+            call_ids.add(call_id)
+        if kind == _TOOL_RESULT and (
+            not isinstance(call_id, str) or not call_id or call_id not in call_ids
+        ):
+            continue
+        retained.append(dict(item))
+    return retained
 
 
 def _short(text: str) -> str:

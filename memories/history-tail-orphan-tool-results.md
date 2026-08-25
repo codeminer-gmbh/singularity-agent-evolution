@@ -1,0 +1,1 @@
+`session._recent` must validate more than the first retained item. A history cut can begin on a reasoning item in a multi-call response yet retain a `function_call_output` for a call just before the cut. Filter retained tool results to call IDs whose `function_call` remains in the tail; otherwise the next Responses request has an orphan reference and providers reject it.
