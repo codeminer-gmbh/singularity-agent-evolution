@@ -86,32 +86,70 @@ def _dockerfile_problems(workspace: Workspace) -> tuple[str, ...]:
     except UnicodeDecodeError as invalid:
         return (f"Dockerfile is not UTF-8 text: {invalid}",)
 
-    instructions = _docker_instructions(text)
+    instructions = _docker_instruction_lines(text)
+    keywords = {keyword for keyword, _ in instructions}
     problems: list[str] = []
-    if "FROM" not in instructions:
+    if "FROM" not in keywords:
         problems.append("Dockerfile has no FROM instruction")
-    if not {"CMD", "ENTRYPOINT"}.intersection(instructions):
+    if not {"CMD", "ENTRYPOINT"}.intersection(keywords):
         problems.append("Dockerfile has no CMD or ENTRYPOINT for a no-argument start")
+    # A bare instruction is not a usable instruction: Docker will reject it
+    # during the build.  Check every occurrence, not just whether another
+    # valid-looking occurrence exists later in a multi-stage recipe.
+    for keyword, argument in instructions:
+        if keyword in {"FROM", "CMD", "ENTRYPOINT"} and not argument:
+            problems.append(f"Dockerfile has a {keyword} instruction without an argument")
     return tuple(problems)
 
 
 def _docker_instructions(source: str) -> set[str]:
-    """Find instruction keywords at logical-line starts in ordinary Dockerfiles."""
-    found: set[str] = set()
-    continuing = False
+    """Find instruction keywords at Dockerfile logical-line starts.
+
+    Kept as a small public helper for callers that only need the old set view;
+    validation itself also needs each instruction's argument.
+    """
+    return {keyword for keyword, _ in _docker_instruction_lines(source)}
+
+
+def _docker_instruction_lines(source: str) -> tuple[tuple[str, str], ...]:
+    """Parse lightweight Dockerfile logical lines without mistaking continuations.
+
+    Docker permits a parser directive such as ``# escape=` `` before the first
+    instruction.  Respecting it matters here: treating a literal backslash as
+    a continuation under that directive can hide a later CMD and wrongly
+    discard a valid successor.  This is intentionally not a complete Docker
+    grammar; it extracts only instruction heads and their joined arguments.
+    """
+    escape = "\\"
+    logical = ""
+    found: list[tuple[str, str]] = []
+    saw_instruction = False
     for line in source.splitlines():
         stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped:
             continue
-        if not continuing:
-            keyword = stripped.split(None, 1)[0].upper()
-            found.add(keyword)
-        # Docker's default escape character is a backslash. Treating any
-        # trailing one as a continuation is conservative and, importantly,
-        # prevents a continuation line in a RUN instruction being mistaken for
-        # a new build instruction.
-        continuing = stripped.endswith("\\")
-    return found
+        if stripped.startswith("#"):
+            directive = stripped[1:].strip()
+            if not saw_instruction and directive.lower().startswith("escape="):
+                requested = directive.split("=", 1)[1].strip()
+                if requested in {"\\", "`"}:
+                    escape = requested
+            continue
+        saw_instruction = True
+        continues = stripped.endswith(escape)
+        piece = stripped[:-1].rstrip() if continues else stripped
+        logical = f"{logical} {piece}".strip() if logical else piece
+        if continues:
+            continue
+        parts = logical.split(None, 1)
+        found.append((parts[0].upper(), parts[1].strip() if len(parts) > 1 else ""))
+        logical = ""
+    # An unterminated continuation will be rejected by Docker.  Represent its
+    # partial instruction too, so a bare FROM/CMD/ENTRYPOINT is not accepted.
+    if logical:
+        parts = logical.split(None, 1)
+        found.append((parts[0].upper(), parts[1].strip() if len(parts) > 1 else ""))
+    return tuple(found)
 
 
 def _unparsable(workspace: Workspace, relative_path: str) -> str:
