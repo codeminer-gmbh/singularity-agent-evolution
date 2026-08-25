@@ -93,6 +93,13 @@ class ToolAgentSession:
                 return self._stopped(conversation, steps, "the time budget ran out")
             steps += 1
             reply = self._model.reply(conversation=_recent(conversation), tools=self._schemas)
+            invalid_reply = _reply_problem(reply)
+            if invalid_reply is not None:
+                # ModelClient already validates provider output, but the
+                # session also supports small alternate Replies adapters.
+                # Refuse an invalid turn before it can either crash history
+                # copying or be sent back to the provider on the next step.
+                return self._stopped(conversation, steps, invalid_reply)
             invalid_calls = _tool_call_ids_problem(reply.tool_calls)
             if invalid_calls is not None:
                 # A function-call output is correlated solely by call_id.  Do
@@ -169,8 +176,46 @@ def _tool_call_ids_problem(calls: Sequence[ToolCall]) -> str | None:
     return None
 
 
+def _reply_problem(reply: Any) -> str | None:
+    """Describe output that is unsafe to retain in the next API request.
+
+    ``ModelClient`` validates these facts for real provider replies.  This
+    second check protects the public ``Replies`` protocol: an alternate adapter
+    can construct ``ModelReply`` directly, and otherwise a bad output item
+    would escape as an exception from ``dict`` or JSON serialization after the
+    model has already spent a step.
+    """
+    if not isinstance(reply, ModelReply):
+        return "the model adapter returned no ModelReply"
+    if not isinstance(reply.text, str):
+        return "the model response had non-text final content"
+    if not isinstance(reply.tool_calls, tuple):
+        return "the model response had an invalid tool-call list"
+    for position, call in enumerate(reply.tool_calls, start=1):
+        if not isinstance(call, ToolCall):
+            return f"function call {position} was not an object"
+    if not isinstance(reply.output, tuple):
+        return "the model response had an invalid output list"
+    if reply.output:
+        for position, item in enumerate(reply.output, start=1):
+            if not isinstance(item, Mapping):
+                return f"model output item {position} was not an object"
+            try:
+                json.dumps(dict(item), allow_nan=False)
+            except (TypeError, ValueError, RecursionError) as invalid:
+                return f"model output item {position} was not JSON-safe ({invalid})"
+        return None
+    # Without the original provider turn the fallback below reconstructs
+    # function calls.  Do not manufacture a turn that a Responses endpoint
+    # cannot deserialize; invalid calls are reported to the caller instead.
+    for position, call in enumerate(reply.tool_calls, start=1):
+        if not isinstance(call.name, str) or not isinstance(call.arguments, str):
+            return f"function call {position} could not be carried safely"
+    return None
+
+
 def _carried_output(reply: ModelReply) -> list[dict[str, Any]]:
-    """Copy the provider turn, with a safe fallback for simple test adapters."""
+    """Copy a provider turn which :func:`_reply_problem` has validated."""
     if reply.output:
         return [dict(item) for item in reply.output]
     # ModelClient always supplies output.  The fallback keeps the protocol

@@ -1,0 +1,1 @@
+`ToolAgentSession` must validate a `ModelReply` received through its public `Replies` protocol even though `ModelClient` validates provider output. Alternate/test adapters can construct the dataclass with malformed runtime field values; reject non-JSON-safe carried output before tool execution or history copying, so an invalid turn cannot crash a later request after side effects.
