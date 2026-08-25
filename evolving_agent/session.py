@@ -34,7 +34,6 @@ _EMPTY_REPLY_NUDGE = (
     "Your previous response contained neither an answer nor a tool call. "
     "Give the complete answer now, or use a tool if more work is necessary."
 )
-_CONTINUES_A_TURN = frozenset({"function_call", _TOOL_RESULT})
 
 
 class Replies(Protocol):
@@ -253,14 +252,40 @@ def _recent(conversation: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         return copied
     head = copied[:2]
     tail = copied[-_HISTORY_LIMIT:]
-    # A trimmed tail can begin inside a provider turn.  Results are appended
-    # after every item in that turn, not necessarily immediately after a call
-    # (providers may include reasoning items), so discard through the whole
-    # initial batch of results.  This prevents both orphan outputs and orphan
-    # calls from being sent back to the Responses API.
-    if tail and tail[0].get("type") in _CONTINUES_A_TURN:
-        while tail and tail[0].get("type") != _TOOL_RESULT:
-            tail.pop(0)
-        while tail and tail[0].get("type") == _TOOL_RESULT:
-            tail.pop(0)
+    # A trimmed tail can begin in the middle of a provider turn.  In
+    # particular, a response may begin with a function call which is trimmed
+    # away, followed by reasoning items and then the call's result.  Looking
+    # only at ``tail[0]`` misses that case and sends an orphan result to the
+    # Responses API.  Detect it from the call IDs instead: every retained
+    # function-call output must have a preceding retained function call.
+    #
+    # Tool results for one provider output batch are appended consecutively by
+    # ``run``.  Once an orphan proves the start is partial, discard the whole
+    # incomplete prefix, including that result batch.  The next item begins a
+    # complete model turn (or is no history at all).
+    tail = _without_partial_provider_prefix(tail)
     return head + tail
+
+
+def _without_partial_provider_prefix(tail: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Remove a leading provider fragment with an unmatched tool result.
+
+    The session creates function-call output records itself, so their IDs are
+    the reliable protocol boundary even when a provider interleaves reasoning,
+    messages, or other output items around its calls.
+    """
+    calls_seen: set[str] = set()
+    for position, item in enumerate(tail):
+        item_type = item.get("type")
+        call_id = item.get("call_id")
+        if item_type == "function_call" and isinstance(call_id, str):
+            calls_seen.add(call_id)
+            continue
+        if item_type != _TOOL_RESULT:
+            continue
+        if not isinstance(call_id, str) or call_id not in calls_seen:
+            end = position
+            while end < len(tail) and tail[end].get("type") == _TOOL_RESULT:
+                end += 1
+            return tail[end:]
+    return tail
