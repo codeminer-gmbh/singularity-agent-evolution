@@ -161,6 +161,19 @@ def run_probe(settings: AgentSettings) -> RunReport:
         )
     except (ModelUnavailableError, McpError) as unreachable:
         return RunReport(succeeded=False, answer="", detail=str(unreachable))
+    except Exception as unexpected:
+        # ``main`` has a last-resort handler too, but this function is a public
+        # mode boundary and is exercised directly by integrations.  Preserve
+        # its report contract if a permissive model/tool adapter raises an
+        # exception outside the expected recovery types.  In particular, do
+        # not allow a traceback to become probe output.
+        description = str(unexpected) or type(unexpected).__name__
+        _LOG.exception("The probe run stopped unexpectedly.")
+        return RunReport(
+            succeeded=False,
+            answer="",
+            detail=f"the probe run stopped unexpectedly ({description})",
+        )
     if outcome.finished and outcome.summary.strip():
         return RunReport(
             succeeded=True,
