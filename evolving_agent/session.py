@@ -33,16 +33,29 @@ from evolving_agent.model import ModelReply, ToolCall, tool_schemas
 
 _LOG = logging.getLogger(__name__)
 
-_HISTORY_LIMIT = 32
+_HISTORY_LIMIT = 64
 """How many recent items are carried forward, besides the opening two.
 
 The system instruction and the message saying what the run is *for* are what a
 session means, so they are never dropped; the middle of a long session is the
-part a model needs least.
+part a model needs least.  One permitted tool batch alone can contain sixteen
+function-call items and sixteen matching result items.  The limit therefore
+leaves room for that complete turn (and its reasoning) rather than trimming
+all of its observations before the model gets its next exchange.
 """
 
 _OBSERVATION_LIMIT = 8_000
 _LOGGED_ARGUMENT_CHARACTERS = 200
+_MAX_TOOL_CALLS_PER_TURN = 16
+"""Most tool calls executed from one model response.
+
+A Responses turn may contain multiple independent calls, which is useful for
+reading a few files at once.  It must not, however, turn one billed exchange
+into an unbounded batch of filesystem changes or commands: the exchange limit
+is also the agent's work budget.  Calls past this limit still receive a result
+so the provider's call/result pairing remains valid, but are not performed.
+"""
+
 _MAX_ARGUMENT_CHARACTERS = 200_000
 """Largest JSON tool argument payload accepted from one model response.
 
@@ -228,9 +241,9 @@ class ToolAgentSession:
                 {
                     "type": _TOOL_RESULT,
                     "call_id": call.identifier,
-                    "output": self._observe(steps, call),
+                    "output": self._observation_for_call(steps, position, call),
                 }
-                for call in reply.tool_calls
+                for position, call in enumerate(reply.tool_calls, start=1)
             )
         return SessionOutcome(
             finished=False,
@@ -239,6 +252,20 @@ class ToolAgentSession:
             reason=f"the step limit of {step_limit} was reached",
             conversation=tuple(_recent(conversation)),
         )
+
+    def _observation_for_call(self, step: int, position: int, call: ToolCall) -> str:
+        """Return a protocol-valid result while enforcing per-turn limits."""
+        if position > _MAX_TOOL_CALLS_PER_TURN:
+            return (
+                "[error] this response requested too many tool calls; only the first "
+                f"{_MAX_TOOL_CALLS_PER_TURN} were run. Combine or defer the rest."
+            )
+        # Commands share this deadline, but reads and writes do not.  Checking
+        # here prevents a very large response full of otherwise cheap calls
+        # from continuing to mutate the workspace after the run has ended.
+        if self._deadline.expired():
+            return "[error] the time budget ran out before this tool call was started"
+        return self._observe(step, call)
 
     def _observe(self, step: int, call: ToolCall) -> str:
         """Take one step and return what the model is told about it.

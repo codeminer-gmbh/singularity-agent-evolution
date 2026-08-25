@@ -1,0 +1,3 @@
+`ToolAgentSession` caps one model response at 16 executed tool calls. Calls beyond it must still get `function_call_output` error items; otherwise Responses API call/result pairing is invalid. The cap keeps an exchange/work budget from becoming unbounded while allowing ordinary parallel file reads.
+
+History must be large enough for this batch plus a reasoning item: 16 calls + 16 results + reasoning exceed a 32-item tail. A tail beginning at a call is correctly discarded as an incomplete turn, but that formerly discarded every fresh observation. Keep at least 64 recent items unless the batch cap is reduced too.
