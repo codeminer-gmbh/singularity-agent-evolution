@@ -1,10 +1,10 @@
 """The agent's entry point: the file its container runs.
 
 The container is started with no command and no arguments — everything about
-the run arrives in the environment — so this module's whole job is to read that
-environment, run the mode it names, and turn what came back into the two things
-the orchestrator actually reads: what was printed on standard output, and the
-process's exit status.
+this run arrives in the environment — so this module's whole job is to read
+that environment, run the mode it names, and turn what came back into the two
+things the orchestrator actually reads: what was printed on standard output,
+and the process's exit status.
 
 Standard output belongs to the answer. In probe mode it *is* the answer, kept
 as an artifact and read by evaluators who never see anything else, so every
@@ -89,6 +89,16 @@ def main(argv: Sequence[str]) -> int:
         return _MISCONFIGURED
     except WorkspaceError as unusable:
         _LOG.error("The workspace could not be used: %s", unusable)
+        return _FAILED
+    except Exception:
+        # A provider, compatible gateway, or filesystem can still fail in a
+        # way its adapter did not anticipate.  Letting that escape produces an
+        # uncontrolled traceback and makes a run's result depend on Python's
+        # default exception handling.  Keep stdout reserved for a genuine
+        # probe answer, report the diagnostic on stderr, and preserve the
+        # documented ordinary-failure status.  Do not catch BaseException:
+        # shutdown and interrupt signals must retain their normal semantics.
+        _LOG.exception("The run stopped unexpectedly.")
         return _FAILED
     if report.answer:
         sys.stdout.write(f"{report.answer}\n")
