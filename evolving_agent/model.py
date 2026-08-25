@@ -95,7 +95,7 @@ class ModelClient:
                 timeout=float(access.timeout_seconds),
                 max_retries=RETRIES,
             )
-        except (OpenAIError, ValueError) as unavailable:
+        except (OpenAIError, TypeError, ValueError) as unavailable:
             raise ModelUnavailableError(
                 f"The model client for {self.endpoint} could not be configured: "
                 f"{unavailable}"
@@ -121,8 +121,15 @@ class ModelClient:
                 store=False,
                 include=[_CARRIED_REASONING],
             )
-        except OpenAIError as unreachable:
-            raise ModelUnavailableError(self._failure(unreachable)) from unreachable
+        except (OpenAIError, TypeError, ValueError) as unavailable:
+            # The SDK normally wraps transport and HTTP failures in
+            # ``OpenAIError``.  Request/response validation can instead raise
+            # ``TypeError`` or ``ValueError`` before there is an API error
+            # object (notably with a permissive OpenAI-compatible gateway).
+            # This boundary has the same recovery contract either way: callers
+            # receive a structured unavailable-model result, never a traceback
+            # that bypasses the probe report or improvement restore path.
+            raise ModelUnavailableError(self._failure(unavailable)) from unavailable
         try:
             if not answered.output:
                 raise ModelUnavailableError(
@@ -136,7 +143,7 @@ class ModelClient:
                 f"{malformed}"
             ) from malformed
 
-    def _failure(self, refused: OpenAIError) -> str:
+    def _failure(self, refused: Exception) -> str:
         if isinstance(refused, APIStatusError) and refused.status_code == _REQUEST_REFUSED:
             return (
                 f"The model {self._access.model_name} at {self.endpoint} would not "
