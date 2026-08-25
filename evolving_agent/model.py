@@ -180,10 +180,11 @@ class ModelClient:
                 timeout=float(access.timeout_seconds),
                 max_retries=RETRIES,
             )
-        except (OpenAIError, ValueError) as unavailable:
-            # A malformed endpoint can fail before the first request reaches
-            # ``reply``.  Treat it like every other unavailable model so both
-            # modes return their promised report instead of leaking a traceback.
+        except (OpenAIError, TypeError, ValueError) as unavailable:
+            # A malformed endpoint or incompatible SDK configuration can fail
+            # before the first request reaches ``reply``.  Treat it like every
+            # other unavailable model so both modes return their promised
+            # report instead of leaking a traceback.
             raise ModelUnavailableError(
                 f"The model client for {self.endpoint} could not be configured: "
                 f"{unavailable}"
@@ -235,7 +236,12 @@ class ModelClient:
                 store=False,
                 include=[_CARRIED_REASONING],
             )
-        except OpenAIError as unreachable:
+        except (OpenAIError, TypeError, ValueError) as unreachable:
+            # The SDK can raise ValueError while decoding a malformed success
+            # body (and TypeError for an incompatible gateway payload) before
+            # it returns a Response object. Those are provider-boundary
+            # failures just like OpenAIError, not agent bugs that should leak
+            # a traceback and, in probe mode, lose the stdout-only result.
             raise ModelUnavailableError(self._failure(unreachable)) from unreachable
         try:
             if not answered.output:
@@ -255,7 +261,7 @@ class ModelClient:
                 f"{malformed}"
             ) from malformed
 
-    def _failure(self, refused: OpenAIError) -> str:
+    def _failure(self, refused: Exception) -> str:
         """Return what to report about an exchange the client could not complete.
 
         The two cases read differently on purpose. A run's failure is evidence
