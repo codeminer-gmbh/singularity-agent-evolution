@@ -16,6 +16,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from evolving_agent.commands import Budget
@@ -57,6 +58,10 @@ class McpClient:
         """
         self._server = server
         self._next_id = 0
+        # Read-only provider batches may issue MCP requests concurrently.
+        # Protect allocation, not the server round trip: responses carry their
+        # captured ID and are valid even when they return out of order.
+        self._id_lock = Lock()
 
     def list_tools(self) -> tuple[ToolDescription, ...]:
         """Return every tool the server publishes.
@@ -170,11 +175,13 @@ class McpClient:
                 that is not a result.
 
         """
-        self._next_id += 1
+        with self._id_lock:
+            self._next_id += 1
+            request_id = self._next_id
         answer = self._server.handle(
             {
                 "jsonrpc": _JSONRPC_VERSION,
-                "id": self._next_id,
+                "id": request_id,
                 "method": method,
                 "params": dict(params),
             }
@@ -186,7 +193,7 @@ class McpClient:
         response_id = answer.get("id")
         # bool is an int subclass, so equality alone would accept ``true`` as
         # the response to request 1 even though it is not that JSON-RPC ID.
-        if type(response_id) is not int or response_id != self._next_id:
+        if type(response_id) is not int or response_id != request_id:
             raise McpError(f"The tool server's answer to {method!r} has the wrong request ID.")
         has_failure = "error" in answer
         has_result = "result" in answer

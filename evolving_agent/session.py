@@ -10,6 +10,7 @@ import logging
 import math
 import time
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -36,6 +37,17 @@ _MAX_TOOL_CALLS_PER_EXCHANGE = 24
 Calls beyond this number still receive a normal function-call output, rather
 than being dropped.  Dropping one would leave an invalid provider turn in the
 history; reporting the refusal lets the model regroup on the next exchange.
+"""
+_MAX_PARALLEL_READS = 8
+_READ_ONLY_TOOLS = frozenset({"list_files", "search_files", "fetch_url", "read_file"})
+"""Tools whose calls may safely overlap when a provider requests a batch.
+
+A whole batch must be read-only before it is parallelized.  This deliberately
+keeps program execution and every workspace mutation ordered exactly as the
+model emitted it; a read adjacent to a write may depend on either side of that
+write.  The bound prevents a malformed response from creating an unbounded
+number of worker threads while still making multi-URL research latency close
+to the slowest fetch instead of the sum of all fetches.
 """
 _TOOL_RESULT = "function_call_output"
 _EMPTY_REPLY_NUDGE = (
@@ -132,8 +144,9 @@ class ToolAgentSession:
                 continue
 
             conversation.extend(_carried_output(reply))
-            for position, call in enumerate(reply.tool_calls, start=1):
-                output = self._tool_output(call, position)
+            for call, output in zip(reply.tool_calls, self._tool_outputs(reply.tool_calls)):
+                # Futures may complete out of order, but protocol outputs must
+                # retain provider call order for predictable history and tests.
                 conversation.append({"type": _TOOL_RESULT, "call_id": call.identifier, "output": output})
         reason = "the step limit was reached"
         if self._deadline.expired():
@@ -143,6 +156,31 @@ class ToolAgentSession:
     def _stopped(self, conversation: list[dict[str, Any]], steps: int, reason: str) -> SessionOutcome:
         _LOG.info("Session stopped after %s steps: %s", steps, reason)
         return SessionOutcome(False, "", steps, reason, tuple(_recent(conversation)))
+
+    def _tool_outputs(self, calls: Sequence[ToolCall]) -> list[str]:
+        """Execute a provider batch, overlapping only independent observations.
+
+        Responses commonly emits several reads in one turn.  Running those
+        serially needlessly adds filesystem, network, and MCP round-trip
+        latency.  Mutation and command batches remain serial because provider
+        order is semantically observable there.  A mixed batch is serial too:
+        a read on either side of a write may be intentionally ordered.
+        """
+        indexed = list(enumerate(calls, start=1))
+        runnable = indexed[:_MAX_TOOL_CALLS_PER_EXCHANGE]
+        if len(runnable) > 1 and all(
+            call.name in _READ_ONLY_TOOLS for _, call in runnable
+        ) and len(runnable) == len(indexed):
+            workers = min(_MAX_PARALLEL_READS, len(runnable))
+            with ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="agent-read"
+            ) as executor:
+                futures = [
+                    executor.submit(self._tool_output, call, position)
+                    for position, call in runnable
+                ]
+                return [future.result() for future in futures]
+        return [self._tool_output(call, position) for position, call in indexed]
 
     def _tool_output(self, call: ToolCall, position: int) -> str:
         """Execute one call, turning every refusal into model-visible text."""
