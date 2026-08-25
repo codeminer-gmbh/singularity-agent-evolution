@@ -54,10 +54,21 @@ class WorkspaceTools:
             ToolDefinition(
                 name="list_files",
                 description=(
-                    "List every file in the workspace with its size in bytes. "
-                    "Takes no arguments."
+                    "List a page of workspace files with sizes. Start with no "
+                    "arguments. If the result says more files remain, call it "
+                    "again with the reported offset."
                 ),
-                input_schema={"type": "object", "properties": {}, "required": []},
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "offset": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Number of files to skip; omit for the first page.",
+                        }
+                    },
+                    "required": [],
+                },
             ),
             ToolDefinition(
                 name="read_file",
@@ -174,20 +185,47 @@ class WorkspaceTools:
             raise ToolFailureError(str(refused)) from refused
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
-        """Return the workspace's files, one per line, with their sizes."""
-        del arguments
-        entries = self._workspace.entries()
-        if not entries:
-            return "The workspace is empty."
-        listing = "\n".join(
-            f"{entry.relative_path} ({entry.byte_size} bytes)" for entry in entries
-        )
-        if len(listing) <= _MAX_LISTING_CHARACTERS:
-            return listing
-        return (
-            f"{listing[:_MAX_LISTING_CHARACTERS]}\n"
-            f"... [truncated at {_MAX_LISTING_CHARACTERS} characters]"
-        )
+        """Return one navigable, context-bounded page of workspace files."""
+        offset = _offset_argument(arguments)
+        page = self._workspace.entry_page(offset)
+        if not page.entries:
+            return (
+                "The workspace is empty."
+                if offset == 0
+                else "There are no more files."
+            )
+
+        lines: list[str] = []
+        used = 0
+        # Never cut a path in half: the caller needs every reported path to be
+        # usable by read_file.  The next offset is based on complete lines.
+        for entry in page.entries:
+            line = f"{entry.relative_path} ({entry.byte_size} bytes)"
+            extra = len(line) + (1 if lines else 0)
+            if lines and used + extra > _MAX_LISTING_CHARACTERS:
+                break
+            lines.append(line)
+            used += extra
+        has_more = page.has_more or len(lines) < len(page.entries)
+        if has_more:
+            # The continuation itself is part of the context budget.  Its
+            # length varies with the offset, so reserve it exactly rather than
+            # silently exceeding the advertised bound on a full page.
+            while True:
+                next_offset = offset + len(lines)
+                marker = (
+                    "... [more files remain; call list_files with offset "
+                    f"{next_offset}]"
+                )
+                if (
+                    used + 1 + len(marker) <= _MAX_LISTING_CHARACTERS
+                    or len(lines) <= 1
+                ):
+                    break
+                removed = lines.pop()
+                used -= len(removed) + (1 if lines else 0)
+            lines.append(marker)
+        return "\n".join(lines)
 
     def _read_file(self, arguments: Mapping[str, Any]) -> str:
         """Return one file's text."""
@@ -237,6 +275,14 @@ class WorkspaceTools:
                 f"--- stderr ---\n{result.stderr}",
             )
         )
+
+
+def _offset_argument(arguments: Mapping[str, Any]) -> int:
+    """Return an optional non-negative listing offset."""
+    value = arguments.get("offset", 0)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ToolFailureError("'offset' must be a non-negative whole number.")
+    return value
 
 
 def _text_argument(

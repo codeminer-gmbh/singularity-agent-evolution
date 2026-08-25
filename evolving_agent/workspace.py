@@ -26,7 +26,7 @@ _MAX_READ_BYTES = 64_000
 """How much of one file a read returns, so a large file cannot fill the context."""
 
 _MAX_LISTED_FILES = 500
-"""How many paths one model-facing listing returns, so a large tree cannot fill the context."""
+"""How many paths one model-facing listing page returns, so a large tree cannot fill the context."""
 
 _SKIPPED_DIRECTORY_NAMES = frozenset({"__pycache__", ".git"})
 """Directories that are never copied into a workspace and never listed.
@@ -48,6 +48,18 @@ class FileEntry:
 
     relative_path: str
     byte_size: int
+
+
+@dataclass(frozen=True)
+class FilePage:
+    """One bounded, stable page of workspace files.
+
+    ``has_more`` is deliberately explicit: a model must never mistake a
+    context-protecting preview for a complete tree.
+    """
+
+    entries: tuple[FileEntry, ...]
+    has_more: bool
 
 
 class Workspace:
@@ -141,19 +153,32 @@ class Workspace:
                 ) from unreadable
             yield FileEntry(relative.as_posix(), byte_size)
 
-    def entries(self) -> tuple[FileEntry, ...]:
-        """Return a bounded, sorted preview of regular files in the tree.
+    def entry_page(self, offset: int = 0) -> FilePage:
+        """Return at most one listing page after ``offset`` eligible files.
 
-        The limit protects the model context. Code that makes a correctness
-        decision must use :meth:`iter_entries` instead, so a file after this
-        preview cannot evade validation or change detection.
+        The extra item is consumed only to say whether another page exists.
+        This makes a truncated listing navigable rather than silently losing
+        files that a successor validator will later inspect.
         """
+        if offset < 0:
+            raise WorkspaceError("A file listing offset cannot be negative.")
         found: list[FileEntry] = []
-        for entry in self.iter_entries():
-            found.append(entry)
+        for index, entry in enumerate(self.iter_entries()):
+            if index < offset:
+                continue
             if len(found) == _MAX_LISTED_FILES:
-                break
-        return tuple(found)
+                return FilePage(tuple(found), has_more=True)
+            found.append(entry)
+        return FilePage(tuple(found), has_more=False)
+
+    def entries(self) -> tuple[FileEntry, ...]:
+        """Return the first bounded preview of regular files in the tree.
+
+        New model-facing code should prefer :meth:`entry_page` so it can tell
+        a preview from a complete listing. Correctness code must use
+        :meth:`iter_entries` instead.
+        """
+        return self.entry_page().entries
 
     def is_empty(self) -> bool:
         """Report whether the tree holds no file worth improving on."""

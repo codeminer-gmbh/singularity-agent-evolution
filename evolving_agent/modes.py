@@ -312,13 +312,19 @@ def _final_answer(
 
 
 def _listing(workspace: Workspace) -> str:
-    """Return the workspace's files as the opening message shows them."""
-    entries = workspace.entries()
-    if not entries:
+    """Return an honest first page of files for the improvement opening."""
+    page = workspace.entry_page()
+    if not page.entries:
         return "(the workspace is empty)"
-    return "\n".join(
-        f"  {entry.relative_path} ({entry.byte_size} bytes)" for entry in entries
+    listing = "\n".join(
+        f"  {entry.relative_path} ({entry.byte_size} bytes)" for entry in page.entries
     )
+    if page.has_more:
+        listing += (
+            "\n  ... (more files exist; use the list_files tool with an offset "
+            "to inspect later pages)"
+        )
+    return listing
 
 
 def _improvement_answer(outcome: SessionOutcome | None) -> str:

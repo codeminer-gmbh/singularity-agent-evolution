@@ -1,0 +1,1 @@
+The improvement-mode opening must use `Workspace.entry_page()` rather than `entries()`: `entries()` deliberately hides whether its 500-file preview was truncated. Preserve `FilePage.has_more` in the text and tell the model to call `list_files` with an offset, otherwise a large successor tree can be mistaken for complete.
