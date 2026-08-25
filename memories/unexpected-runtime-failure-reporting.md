@@ -1,0 +1,1 @@
+`main.main` is the final containment boundary for runtime faults. Keep a broad `Exception` handler around mode execution (but not `BaseException`): it logs diagnostics to stderr and returns the ordinary failed-run status, so a probe never leaks a traceback to stdout or crashes without an outcome. Mode-specific handling should remain more informative where it can safely recover.

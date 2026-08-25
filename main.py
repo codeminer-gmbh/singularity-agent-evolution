@@ -90,6 +90,14 @@ def main(argv: Sequence[str]) -> int:
     except WorkspaceError as unusable:
         _LOG.error("The workspace could not be used: %s", unusable)
         return _FAILED
+    except Exception:
+        # This is the last process boundary.  Individual components handle
+        # failures they can describe or recover from, but an unforeseen
+        # runtime failure must still be an ordinary failed run rather than a
+        # traceback-only process death.  In particular, probe stdout remains
+        # reserved for a model answer; the traceback is diagnostics on stderr.
+        _LOG.exception("The run stopped because of an unexpected internal error.")
+        return _FAILED
     if report.answer:
         sys.stdout.write(f"{report.answer}\n")
         sys.stdout.flush()
