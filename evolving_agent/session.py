@@ -93,6 +93,19 @@ class ToolAgentSession:
                 return self._stopped(conversation, steps, "the time budget ran out")
             steps += 1
             reply = self._model.reply(conversation=_recent(conversation), tools=self._schemas)
+            invalid_calls = _tool_call_ids_problem(reply.tool_calls)
+            if invalid_calls is not None:
+                # A function-call output is correlated solely by call_id.  Do
+                # not execute either call or carry this malformed provider
+                # turn forward: duplicate IDs would make the next request
+                # ambiguous.  ModelClient rejects this too, but the session
+                # protocol is public and small alternate Replies adapters may
+                # construct ModelReply directly.
+                return self._stopped(
+                    conversation,
+                    steps,
+                    invalid_calls,
+                )
             if not reply.tool_calls:
                 if reply.text:
                     _LOG.info("Step %s: done", steps)
@@ -136,6 +149,24 @@ class ToolAgentSession:
         boundary directly; the implementation itself is stateless.
         """
         return _observe(self._tools, call)
+
+
+def _tool_call_ids_problem(calls: Sequence[ToolCall]) -> str | None:
+    """Describe an unusable call-ID set before tool work begins.
+
+    A call ID is the only key that joins a function call to its result in a
+    Responses request.  Consequently a malformed or repeated key makes the
+    *entire provider turn* unsafe to carry forward, not merely that one call.
+    """
+    seen: set[str] = set()
+    for position, call in enumerate(calls, start=1):
+        identifier = call.identifier
+        if not isinstance(identifier, str) or not identifier:
+            return f"function call {position} had no usable call ID"
+        if identifier in seen:
+            return f"the model response repeated function call ID {identifier!r}"
+        seen.add(identifier)
+    return None
 
 
 def _carried_output(reply: ModelReply) -> list[dict[str, Any]]:
