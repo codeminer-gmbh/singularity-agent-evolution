@@ -250,6 +250,14 @@ class ToolAgentSession:
         a half-written tree out of the next cycle.
         """
         _LOG.info("Step %s: %s %s", step, call.name, _short(call.arguments))
+        # A response can contain several function calls.  The deadline is
+        # checked before asking for a response, but it can pass while an
+        # earlier call in that same response is running.  Do not let the
+        # remaining calls mutate the workspace after the run has ended; still
+        # return one result for each call so the carried provider turn remains
+        # protocol-valid if the caller asks the model for a final answer.
+        if self._deadline.expired():
+            return "[error] the time budget ran out before this tool call could run"
         arguments = _arguments(call.arguments)
         if isinstance(arguments, str):
             return f"[error] {arguments}"

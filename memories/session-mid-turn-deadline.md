@@ -1,0 +1,1 @@
+A model response may request multiple tools. The session deadline can expire while an earlier call runs, so `_observe` checks it again before every individual call and emits an error result instead of executing a late call. Still append that result: it preserves the function-call/output pairing required if the bounded conversation is reused for a final probe answer.
