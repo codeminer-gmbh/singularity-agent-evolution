@@ -1,0 +1,1 @@
+`RULES.md` is externally immutable, so successor validation now requires it and compares its SHA-256 digest against the baseline captured before an improvement session. Pass that baseline through both initial and repair validation; merely requiring the file would let its contents be rewritten.

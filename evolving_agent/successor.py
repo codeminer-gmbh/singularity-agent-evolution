@@ -10,10 +10,11 @@ evaluators are for.
 """
 
 import ast
+import hashlib
 
 from evolving_agent.workspace import Workspace, WorkspaceError
 
-REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py", "requirements.txt")
+REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py", "requirements.txt", "RULES.md")
 """Build and runtime inputs that every iteration must retain at its root."""
 
 NONEMPTY_REQUIRED_FILES: tuple[str, ...] = ("Dockerfile", "main.py")
@@ -27,7 +28,9 @@ _MAX_SCANNED_BYTES = 1_000_000
 _PYTHON_SUFFIX = ".py"
 
 
-def successor_problems(workspace: Workspace) -> tuple[str, ...]:
+def successor_problems(
+    workspace: Workspace, *, immutable_rules_digest: str | None = None
+) -> tuple[str, ...]:
     """Return everything that stops this tree being a usable next iteration.
 
     The workspace's model-facing listing is intentionally capped, but this is
@@ -51,8 +54,24 @@ def successor_problems(workspace: Workspace) -> tuple[str, ...]:
         for required in NONEMPTY_REQUIRED_FILES
         if present.get(required) == 0
     )
+    if immutable_rules_digest is not None and rules_digest(workspace) != immutable_rules_digest:
+        problems.append("RULES.md was changed; its external contract is immutable")
     problems.extend(_unparsable(workspace, path) for path in sorted(present))
     return tuple(problem for problem in problems if problem)
+
+
+def rules_digest(workspace: Workspace) -> str | None:
+    """Return the current RULES.md digest, or ``None`` if it cannot be read."""
+    relative_path = "RULES.md"
+    try:
+        digest = hashlib.sha256()
+        with workspace.resolve(relative_path).open("rb") as handle:
+            for chunk in iter(lambda: handle.read(64 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except (OSError, WorkspaceError):
+        return None
+
 
 
 def _unparsable(workspace: Workspace, relative_path: str) -> str:
