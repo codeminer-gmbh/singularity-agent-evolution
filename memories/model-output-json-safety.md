@@ -1,0 +1,1 @@
+`ModelClient._reply_of` retains each provider output item and submits it verbatim in the next Responses request. Validate each `model_dump()` result with `json.dumps(..., allow_nan=False)` before returning tool calls: this rejects malformed OpenAI-compatible gateway output before it can trigger workspace tool side effects and then fail only on the next request's serialization.

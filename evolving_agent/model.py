@@ -13,6 +13,7 @@ combine its reasoning and function tools there. Provider state stays disabled;
 the response turn, including sealed reasoning, is carried by the session.
 """
 
+import json
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -169,6 +170,18 @@ def _reply_of(answered: Response) -> ModelReply:
         dumped = item.model_dump(exclude_none=True)
         if not isinstance(dumped, Mapping):
             raise ValueError(f"output item {position} is not an object")
+        # The complete output is sent back on the next Responses request.  A
+        # permissive OpenAI-compatible gateway can put Python-only values in a
+        # loosely decoded response; accepting one here would run its requested
+        # tools and only then fail while serializing the next turn.  Reject it
+        # at this boundary, before a malformed provider turn can cause side
+        # effects in the workspace.
+        try:
+            json.dumps(dumped, allow_nan=False)
+        except (TypeError, ValueError) as invalid_output:
+            raise ValueError(
+                f"output item {position} is not JSON-safe: {invalid_output}"
+            ) from invalid_output
         carried.append(dumped)
         if not isinstance(item, ResponseFunctionToolCall):
             continue
