@@ -113,7 +113,14 @@ class ModelClient:
         conversation: Sequence[Mapping[str, Any]],
         tools: Sequence[FunctionToolParam] = (),
     ) -> ModelReply:
-        """Ask the model once and validate the answer before the session uses it."""
+        """Ask the model once and validate the answer before the session uses it.
+
+        The official SDK normally turns failures into ``OpenAIError``, but a
+        compatible endpoint can exercise less common SDK/parser paths which
+        raise another ordinary exception.  This is the process's boundary to
+        that external service: normalize such a failure too, rather than
+        letting a probe lose its report or an improvement bypass restoration.
+        """
         try:
             answered = self._client.responses.create(
                 model=self._access.model_name,
@@ -127,10 +134,14 @@ class ModelClient:
             # ``OpenAIError``.  Request/response validation can instead raise
             # ``TypeError`` or ``ValueError`` before there is an API error
             # object (notably with a permissive OpenAI-compatible gateway).
-            # This boundary has the same recovery contract either way: callers
-            # receive a structured unavailable-model result, never a traceback
-            # that bypasses the probe report or improvement restore path.
             raise ModelUnavailableError(self._failure(unavailable)) from unavailable
+        except Exception as unexpected:
+            # Do not catch BaseException: interruption and process shutdown
+            # must retain their usual meaning.  An ordinary exception at this
+            # boundary is indistinguishable to the caller from a failed model
+            # exchange and has the same safe recovery path.
+            _LOG.exception("The model request failed outside the SDK error hierarchy.")
+            raise ModelUnavailableError(self._failure(unexpected)) from unexpected
         try:
             if not answered.output:
                 raise ModelUnavailableError(
@@ -138,11 +149,22 @@ class ModelClient:
                 )
             _LOG.debug("The model produced %s output item(s).", len(answered.output))
             return _reply_of(answered)
+        except ModelUnavailableError:
+            raise
         except (AttributeError, TypeError, ValueError) as malformed:
             raise ModelUnavailableError(
                 f"The model at {self.endpoint} returned an unusable response: "
                 f"{malformed}"
             ) from malformed
+        except Exception as unexpected:
+            # Model objects supplied by compatible gateways can have custom
+            # property access or serialization.  Keep an unexpected failure in
+            # that external response adapter inside the availability contract.
+            _LOG.exception("The model response could not be inspected.")
+            raise ModelUnavailableError(
+                f"The model at {self.endpoint} returned an unusable response: "
+                f"{unexpected}"
+            ) from unexpected
 
     def _failure(self, refused: Exception) -> str:
         if isinstance(refused, APIStatusError) and refused.status_code == _REQUEST_REFUSED:
@@ -193,13 +215,13 @@ def _reply_of(answered: Response) -> ModelReply:
         if identifier in call_ids:
             # A function-call output is matched only by ``call_id``.  Sending
             # two outputs for one identifier makes the next provider request
-            # ambiguous (and commonly rejected), so do not let a malformed
-            # provider turn poison the session history.
-            raise ValueError(f"function call {position} repeats call ID {identifier!r}")
+            # ambiguous, so reject the whole response before a duplicated tool
+            # can make side effects.
+            raise ValueError(f"function call {position} duplicates call ID {identifier!r}")
         if not isinstance(name, str) or not name:
             raise ValueError(f"function call {position} has no usable name")
         if not isinstance(arguments, str):
             raise ValueError(f"function call {position} has non-text arguments")
         call_ids.add(identifier)
-        calls.append(ToolCall(identifier=identifier, name=name, arguments=arguments or "{}"))
+        calls.append(ToolCall(identifier=identifier, name=name, arguments=arguments))
     return ModelReply(text=text, tool_calls=tuple(calls), output=tuple(carried))
