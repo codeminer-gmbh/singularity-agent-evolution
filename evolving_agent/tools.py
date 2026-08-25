@@ -15,6 +15,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from evolving_agent.archives import ArchiveError, inspect_archive
 from evolving_agent.commands import CommandRunner
 from evolving_agent.documents import DocumentError, extract_document, page_text
 from evolving_agent.patches import PatchError, prepare_unified_diff
@@ -198,6 +199,41 @@ class WorkspaceTools:
                             "type": "integer",
                             "minimum": 1,
                             "description": "First 1-based extracted character; defaults to 1.",
+                            "default": 1,
+                        },
+                        "max_characters": {
+                            "type": "integer",
+                            "minimum": 100,
+                            "maximum": 7000,
+                            "description": "Characters to return; defaults to 7000.",
+                            "default": 7000,
+                        },
+                    },
+                    "required": ["path"],
+                },
+            ),
+            ToolDefinition(
+                name="inspect_archive",
+                description=(
+                    "Safely list a ZIP or tar archive, or read one exact text member "
+                    "without extracting it. Supports .zip, .tar, and gzip/bzip2/xz tar "
+                    "variants. Omit member to discover names; text output is pageable."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Archive path relative to the workspace root.",
+                        },
+                        "member": {
+                            "type": "string",
+                            "description": "Exact regular-file member to read; omit to list members.",
+                        },
+                        "start_character": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "First 1-based output character; defaults to 1.",
                             "default": 1,
                         },
                         "max_characters": {
@@ -399,6 +435,7 @@ class WorkspaceTools:
             "fetch_url": self._fetch_url,
             "read_file": self._read_file,
             "read_document": self._read_document,
+            "inspect_archive": self._inspect_archive,
             "write_file": self._write_file,
             "edit_file": self._edit_file,
             "apply_edits": self._apply_edits,
@@ -414,7 +451,9 @@ class WorkspaceTools:
             )
         try:
             return handler(arguments)
-        except (WorkspaceError, WebFetchError, DocumentError, PatchError) as refused:
+        except (
+            WorkspaceError, WebFetchError, DocumentError, ArchiveError, PatchError
+        ) as refused:
             raise ToolFailureError(str(refused)) from refused
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
@@ -508,6 +547,28 @@ class WorkspaceTools:
         data = self._workspace.read_bytes(path, max_bytes=32_000_000)
         return page_text(
             extract_document(data, path),
+            start_character=start,
+            max_characters=maximum,
+        )
+
+    def _inspect_archive(self, arguments: Mapping[str, Any]) -> str:
+        """List a bounded archive or page through one exact text member."""
+        path = _text_argument(arguments, "path")
+        raw_member = arguments.get("member")
+        if raw_member is not None and (
+            not isinstance(raw_member, str) or not raw_member
+        ):
+            raise ToolFailureError("'member' must be a non-empty string when supplied.")
+        start = _optional_positive_integer(arguments, "start_character") or 1
+        maximum = _optional_positive_integer(
+            arguments, "max_characters", maximum=7000
+        ) or 7000
+        if maximum < 100:
+            raise ToolFailureError("'max_characters' must be at least 100.")
+        data = self._workspace.read_bytes(path, max_bytes=32_000_000)
+        text = inspect_archive(data, path, raw_member)
+        return page_text(
+            text,
             start_character=start,
             max_characters=maximum,
         )

@@ -17,7 +17,9 @@ single-file edits or transactional multi-file edit batches, run bounded
 commands, observe their results, and repeat until it returns a final response.
 Command calls may select a contained workspace subdirectory, supply standard
 input, and overlay environment variables, so build tools and interactive-style
-programs can be exercised directly without relying on shell syntax.
+programs can be exercised directly without relying on shell syntax. Specialized
+readers expose paged text from office documents and safely list/read members of
+ZIP and compressed tar archives without extracting links or paths to disk.
 
 Requests use `/v1/responses` with `store: false`. The session therefore carries
 its own model output and trims history when necessary. The implementation is
@@ -108,6 +110,8 @@ are pinned in `requirements.txt`; runtime budgets live in
 | `evolving_agent/mcp_server.py` | MCP workspace tools                      |
 | `evolving_agent/model.py`      | Responses API client                     |
 | `evolving_agent/workspace.py`  | Contained filesystem operations          |
+| `evolving_agent/documents.py`  | Office and ebook text extraction         |
+| `evolving_agent/archives.py`   | Bounded archive listing and member reads |
 | `evolving_agent/successor.py`  | Next-iteration validation                |
 
 The MCP server can also run over stdio:
