@@ -1,0 +1,1 @@
+The entry point must retain a final `except Exception` around mode execution. Provider adapters and filesystem operations can raise errors outside the expected configuration/workspace types; log their traceback to stderr and return status 1 so probe stdout remains exclusively the final answer.

@@ -90,6 +90,12 @@ def main(argv: Sequence[str]) -> int:
     except WorkspaceError as unusable:
         _LOG.error("The workspace could not be used: %s", unusable)
         return _FAILED
+    except Exception:
+        # A provider adapter or an unexpected filesystem race must not leak a
+        # traceback to probe stdout or turn a recoverable run failure into an
+        # ambiguous process crash.  Keep the traceback in diagnostics.
+        _LOG.exception("Unexpected failure while running the agent.")
+        return _FAILED
     if report.answer:
         sys.stdout.write(f"{report.answer}\n")
         sys.stdout.flush()
