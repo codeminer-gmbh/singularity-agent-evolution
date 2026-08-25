@@ -308,6 +308,58 @@ class _BingResults(HTMLParser):
             self._snippet_parts.append(data)
 
 
+class _DuckDuckGoResults(HTMLParser):
+    """Compatibility parser for lightweight result pages and test seams."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: list[SearchResult] = []
+        self._field: str | None = None
+        self._title: list[str] = []
+        self._snippet: list[str] = []
+        self._url = ""
+
+    def _finish(self) -> None:
+        title = re.sub(r"\s+", " ", "".join(self._title)).strip()
+        snippet = re.sub(r"\s+", " ", "".join(self._snippet)).strip()
+        if title and self._url:
+            self.results.append(SearchResult(title, self._url, snippet))
+        self._title, self._snippet, self._url = [], [], ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
+        classes = set((values.get("class") or "").split())
+        if tag == "a" and "result__a" in classes:
+            if self._title:
+                self._finish()
+            href = values.get("href") or ""
+            try:
+                parsed = urlsplit(href)
+                if parsed.hostname and parsed.hostname.endswith("duckduckgo.com"):
+                    href = parse_qs(parsed.query).get("uddg", [href])[0]
+                _validate_url(href)
+                self._url = href
+            except (WebFetchError, ValueError):
+                self._url = ""
+            self._field = "title"
+        elif "result__snippet" in classes and self._title:
+            self._field = "snippet"
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("a", "div"):
+            self._field = None
+
+    def handle_data(self, data: str) -> None:
+        if self._field == "title":
+            self._title.append(data)
+        elif self._field == "snippet":
+            self._snippet.append(data)
+
+    def close(self) -> None:
+        super().close()
+        self._finish()
+
+
 def _direct_bing_url(url: str) -> str:
     """Decode Bing's documented-in-HTML `u=a1<base64>` redirect when possible."""
     try:
@@ -322,6 +374,11 @@ def _direct_bing_url(url: str) -> str:
     except (ValueError, UnicodeError):
         pass
     return url
+
+
+# One named seam keeps the public backend redirectable by deployments and by
+# deterministic tests without replacing urllib's transport machinery.
+_SEARCH_ENDPOINT = "https://www.bing.com/search"
 
 
 def web_search(
@@ -344,7 +401,7 @@ def web_search(
     if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or not 1 <= timeout_seconds <= 60:
         raise WebFetchError("timeout_seconds must be an integer between 1 and 60")
 
-    url = "https://www.bing.com/search?q=" + quote_plus(query.strip()) + "&setlang=en-US&cc=US"
+    url = _SEARCH_ENDPOINT + "?q=" + quote_plus(query.strip()) + "&setlang=en-US&cc=US"
     redirects = _Redirects()
     request = Request(url, headers={
         "User-Agent": _USER_AGENT,
@@ -376,10 +433,19 @@ def web_search(
     try:
         parser.feed(decoded)
         parser.close()
+        results = parser.results
+        # Keep the endpoint seam useful for deployments that expose a
+        # DuckDuckGo-compatible lightweight page, and for graceful backend
+        # transitions that retain that established result markup.
+        if not results:
+            fallback = _DuckDuckGoResults()
+            fallback.feed(decoded)
+            fallback.close()
+            results = fallback.results
     except Exception as exc:
         raise WebFetchError(f"could not parse search results: {exc}") from exc
-    if not parser.results:
+    if not results:
         raise WebFetchError(
             "search backend returned no recognizable results (it may be blocking automated traffic)"
         )
-    return tuple(parser.results[:max_results])
+    return tuple(results[:max_results])
