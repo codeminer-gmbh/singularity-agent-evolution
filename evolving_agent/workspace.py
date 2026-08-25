@@ -16,7 +16,7 @@ import os
 import shutil
 import stat
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -62,6 +62,25 @@ class SearchMatch:
     relative_path: str
     line_number: int
     line: str
+
+
+@dataclass(frozen=True)
+class ExactTextEdit:
+    """One guarded replacement in a potentially multi-file edit batch."""
+
+    relative_path: str
+    old_text: str
+    new_text: str
+    replace_all: bool = False
+
+
+@dataclass(frozen=True)
+class TextEditResult:
+    """The observable result of one replacement in a batch."""
+
+    relative_path: str
+    replacements: int
+    resulting_bytes: int
 
 
 @dataclass(frozen=True)
@@ -280,6 +299,97 @@ class Workspace:
         if truncated:
             return f"{text}\n{marker}"
         return text
+
+    def apply_text_edits(
+        self, edits: Sequence[ExactTextEdit]
+    ) -> tuple[TextEditResult, ...]:
+        """Preflight and apply an ordered batch of guarded text replacements.
+
+        Edits to the same file are evaluated in order against the preceding
+        edit's result.  Every path, UTF-8 decode, and occurrence guard is
+        checked before any write occurs, so a stale edit cannot leave half of
+        a cross-file refactor behind.  Writes use the same atomic replacement
+        as :meth:`replace_text`; if a later write fails, earlier writes are
+        restored on a best-effort basis and any rollback failure is reported
+        explicitly rather than hidden.
+        """
+        if not edits:
+            raise WorkspaceError("At least one text edit is required.")
+
+        originals: dict[Path, str] = {}
+        updated: dict[Path, str] = {}
+        path_order: list[Path] = []
+        prepared: list[tuple[ExactTextEdit, Path, int]] = []
+
+        # Resolve and transform entirely in memory before touching the tree.
+        for index, edit in enumerate(edits, 1):
+            if not edit.old_text:
+                raise WorkspaceError(f"Edit {index} has empty old_text.")
+            path = self.resolve(edit.relative_path)
+            if not path.is_file():
+                raise WorkspaceError(
+                    f"Edit {index}: {edit.relative_path!r} is not a file in the workspace."
+                )
+            if path not in originals:
+                try:
+                    text = path.read_text(encoding="utf-8")
+                except (OSError, UnicodeError) as unreadable:
+                    raise WorkspaceError(
+                        f"Edit {index}: {edit.relative_path!r} could not be read as "
+                        f"UTF-8 text: {unreadable}"
+                    ) from unreadable
+                originals[path] = text
+                updated[path] = text
+                path_order.append(path)
+
+            current = updated[path]
+            occurrences = current.count(edit.old_text)
+            if occurrences == 0:
+                raise WorkspaceError(
+                    f"Edit {index}: old_text was not found in {edit.relative_path!r}; "
+                    "no files were changed."
+                )
+            if occurrences > 1 and not edit.replace_all:
+                raise WorkspaceError(
+                    f"Edit {index}: old_text occurs {occurrences} times in "
+                    f"{edit.relative_path!r}; include more context or set "
+                    "replace_all to true. No files were changed."
+                )
+            count = occurrences if edit.replace_all else 1
+            updated[path] = current.replace(
+                edit.old_text, edit.new_text, -1 if edit.replace_all else 1
+            )
+            prepared.append((edit, path, count))
+
+        encoded = {path: text.encode("utf-8") for path, text in updated.items()}
+        committed: list[Path] = []
+        try:
+            for path in path_order:
+                if updated[path] == originals[path]:
+                    continue
+                _replace_text_atomically(path, encoded[path])
+                committed.append(path)
+        except (OSError, UnicodeError, WorkspaceError) as unwritable:
+            rollback_errors: list[str] = []
+            for path in reversed(committed):
+                try:
+                    _replace_text_atomically(path, originals[path].encode("utf-8"))
+                except (OSError, UnicodeError, WorkspaceError) as rollback_error:
+                    rollback_errors.append(f"{path.name}: {rollback_error}")
+            if rollback_errors:
+                raise WorkspaceError(
+                    "Batch edit failed and rollback was incomplete; inspect the workspace. "
+                    + "; ".join(rollback_errors)
+                ) from unwritable
+            raise WorkspaceError(
+                f"Batch edit could not be committed; earlier writes were rolled back: {unwritable}"
+            ) from unwritable
+
+        final_sizes = {path: len(data) for path, data in encoded.items()}
+        return tuple(
+            TextEditResult(edit.relative_path, count, final_sizes[path])
+            for edit, path, count in prepared
+        )
 
     def replace_text(
         self,

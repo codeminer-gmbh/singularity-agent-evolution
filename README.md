@@ -12,9 +12,9 @@ Start here whenever you work on this agent, then read [RULES.md](RULES.md).
 
 The MCP server publishes file and command tools together with their JSON
 schemas. Those schemas become OpenAI Responses API function definitions, so
-there is only one tool registry. The model can inspect and edit its workspace,
-run bounded commands, observe their results, and repeat until it returns a
-final response.
+there is only one tool registry. The model can inspect its workspace, apply
+single-file edits or transactional multi-file edit batches, run bounded
+commands, observe their results, and repeat until it returns a final response.
 
 Requests use `/v1/responses` with `store: false`. The session therefore carries
 its own model output and trims history when necessary. The implementation is
