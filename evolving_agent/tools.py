@@ -17,7 +17,7 @@ from typing import Any
 
 from evolving_agent.commands import CommandRunner
 from evolving_agent.web import WebFetchError, fetch_url, web_search
-from evolving_agent.workspace import Workspace, WorkspaceError
+from evolving_agent.workspace import TextReplacement, Workspace, WorkspaceError
 
 _MAX_LISTING_CHARACTERS = 8_000
 
@@ -228,6 +228,50 @@ class WorkspaceTools:
                 },
             ),
             ToolDefinition(
+                name="edit_files",
+                description=(
+                    "Atomically apply up to 50 ordered exact-text edits across one or "
+                    "more existing UTF-8 files. Every edit is validated before any file "
+                    "is written, so a stale or ambiguous edit changes nothing. Edits to "
+                    "the same file run in array order. Prefer this for coherent refactors."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "edits": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 50,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "path": {
+                                        "type": "string",
+                                        "description": "Path relative to the workspace root.",
+                                    },
+                                    "old_text": {
+                                        "type": "string",
+                                        "description": "Exact existing text; must not be empty.",
+                                    },
+                                    "new_text": {
+                                        "type": "string",
+                                        "description": "Replacement text; may be empty.",
+                                    },
+                                    "replace_all": {
+                                        "type": "boolean",
+                                        "default": False,
+                                    },
+                                },
+                                "required": ["path", "old_text", "new_text"],
+                                "additionalProperties": False,
+                            },
+                        }
+                    },
+                    "required": ["edits"],
+                    "additionalProperties": False,
+                },
+            ),
+            ToolDefinition(
                 name="delete_path",
                 description="Remove one file or directory from the workspace.",
                 input_schema={
@@ -293,6 +337,7 @@ class WorkspaceTools:
             "read_file": self._read_file,
             "write_file": self._write_file,
             "edit_file": self._edit_file,
+            "edit_files": self._edit_files,
             "delete_path": self._delete_path,
             "run_command": self._run_command,
         }
@@ -408,6 +453,39 @@ class WorkspaceTools:
             f"Edited {path}: replaced {replacements} {noun}; "
             f"the file is now {written} bytes."
         )
+
+    def _edit_files(self, arguments: Mapping[str, Any]) -> str:
+        """Apply a bounded transaction of exact-text edits across files."""
+        raw_edits = arguments.get("edits")
+        if not isinstance(raw_edits, list) or not raw_edits:
+            raise ToolFailureError("'edits' must be a non-empty array.")
+        if len(raw_edits) > 50:
+            raise ToolFailureError("'edits' may contain at most 50 entries.")
+
+        edits: list[TextReplacement] = []
+        for index, raw_edit in enumerate(raw_edits):
+            if not isinstance(raw_edit, Mapping):
+                raise ToolFailureError(f"'edits[{index}]' must be an object.")
+            try:
+                edit = TextReplacement(
+                    relative_path=_text_argument(raw_edit, "path"),
+                    old_text=_text_argument(raw_edit, "old_text"),
+                    new_text=_text_argument(raw_edit, "new_text", allow_empty=True),
+                    replace_all=_boolean_argument(
+                        raw_edit, "replace_all", default=False
+                    ),
+                )
+            except ToolFailureError as invalid:
+                raise ToolFailureError(f"Invalid edits[{index}]: {invalid}") from invalid
+            edits.append(edit)
+
+        results = self._workspace.replace_many(edits)
+        details = ", ".join(
+            f"{result.relative_path}: {result.replacements} replacement(s), "
+            f"{result.byte_size} bytes"
+            for result in results
+        )
+        return f"Edited {len(results)} file(s) atomically: {details}."
 
     def _delete_path(self, arguments: Mapping[str, Any]) -> str:
         """Remove one path and report that it is gone."""

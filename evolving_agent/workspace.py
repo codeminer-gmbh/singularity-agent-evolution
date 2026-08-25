@@ -16,7 +16,7 @@ import os
 import shutil
 import stat
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -72,6 +72,25 @@ class SearchReport:
     files_searched: int
     bytes_searched: int
     truncated: bool
+
+
+@dataclass(frozen=True)
+class TextReplacement:
+    """One guarded replacement in a multi-file source transaction."""
+
+    relative_path: str
+    old_text: str
+    new_text: str
+    replace_all: bool = False
+
+
+@dataclass(frozen=True)
+class ReplacementResult:
+    """The result for one file changed by a replacement transaction."""
+
+    relative_path: str
+    replacements: int
+    byte_size: int
 
 
 def _refuse_root_symlink_components(root: Path) -> None:
@@ -331,6 +350,104 @@ class Workspace:
                 f"{relative_path!r} could not be edited: {unwritable}"
             ) from unwritable
         return count, written
+
+    def replace_many(
+        self, replacements: Sequence[TextReplacement]
+    ) -> tuple[ReplacementResult, ...]:
+        """Apply ordered exact replacements across files as one guarded transaction.
+
+        Every path is read and every occurrence check is completed before the first
+        write. Replacements for the same file are applied in the supplied order, so
+        a later replacement may intentionally target text produced by an earlier one.
+        If an unexpected write fails after committing another file, the already
+        committed files are restored before the error is reported.
+        """
+        if not replacements:
+            raise WorkspaceError("At least one text replacement is required.")
+
+        paths: dict[Path, str] = {}
+        originals: dict[Path, str] = {}
+        updated: dict[Path, str] = {}
+        counts: dict[Path, int] = {}
+
+        # This complete planning pass is the important transaction boundary: an
+        # ambiguous or stale replacement in the final file cannot leave the first
+        # file edited, unlike a batch of independent edit_file calls.
+        for replacement in replacements:
+            if not replacement.old_text:
+                raise WorkspaceError("The text to replace must not be empty.")
+            path = self.resolve(replacement.relative_path)
+            if path not in originals:
+                if not path.is_file():
+                    raise WorkspaceError(
+                        f"{replacement.relative_path!r} is not a file in the workspace."
+                    )
+                try:
+                    original = path.read_text(encoding="utf-8")
+                except (OSError, UnicodeError) as unreadable:
+                    raise WorkspaceError(
+                        f"{replacement.relative_path!r} could not be read as UTF-8 text: "
+                        f"{unreadable}"
+                    ) from unreadable
+                paths[path] = replacement.relative_path
+                originals[path] = original
+                updated[path] = original
+                counts[path] = 0
+
+            current = updated[path]
+            occurrences = current.count(replacement.old_text)
+            if occurrences == 0:
+                raise WorkspaceError(
+                    f"The requested old text was not found in "
+                    f"{replacement.relative_path!r}; no files were changed."
+                )
+            if occurrences > 1 and not replacement.replace_all:
+                raise WorkspaceError(
+                    f"The requested old text occurs {occurrences} times in "
+                    f"{replacement.relative_path!r}; include more context or set "
+                    "replace_all to true. No files were changed."
+                )
+            count = occurrences if replacement.replace_all else 1
+            updated[path] = current.replace(
+                replacement.old_text,
+                replacement.new_text,
+                -1 if replacement.replace_all else 1,
+            )
+            counts[path] += count
+
+        try:
+            encoded = {path: text.encode("utf-8") for path, text in updated.items()}
+            original_bytes = {
+                path: text.encode("utf-8") for path, text in originals.items()
+            }
+        except UnicodeEncodeError as unencodable:
+            raise WorkspaceError(
+                f"A replacement could not be encoded as UTF-8: {unencodable}"
+            ) from unencodable
+
+        committed: list[Path] = []
+        try:
+            for path, content in encoded.items():
+                _replace_text_atomically(path, content)
+                committed.append(path)
+        except OSError as unwritable:
+            rollback_errors: list[str] = []
+            for path in reversed(committed):
+                try:
+                    _replace_text_atomically(path, original_bytes[path])
+                except OSError as unrestorable:
+                    rollback_errors.append(f"{paths[path]}: {unrestorable}")
+            detail = ""
+            if rollback_errors:
+                detail = "; rollback also failed for " + ", ".join(rollback_errors)
+            raise WorkspaceError(
+                f"The replacement transaction could not be committed: {unwritable}{detail}"
+            ) from unwritable
+
+        return tuple(
+            ReplacementResult(paths[path], counts[path], len(encoded[path]))
+            for path in encoded
+        )
 
     def search_text(
         self,
