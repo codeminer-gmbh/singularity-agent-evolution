@@ -12,6 +12,7 @@ in error, carrying the sentence the server wrote, which is exactly what the
 model needs in order to try something else.
 """
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,6 +66,8 @@ class McpClient:
         and callable surfaces diverge.  In particular, validating the schema
         here prevents an arbitrary response value from reaching the model
         adapter, where it would otherwise cause an unrelated ``TypeError``.
+        Duplicate names are rejected for the same reason: the model API cannot
+        distinguish two functions with one name.
 
         Returns:
             The published tools, in the order the server listed them.
@@ -78,6 +81,7 @@ class McpClient:
         if not isinstance(published, list):
             raise McpError("The tool server published no tool list.")
         descriptions: list[ToolDescription] = []
+        names: set[str] = set()
         for position, tool in enumerate(published, start=1):
             if not isinstance(tool, Mapping):
                 raise McpError(f"Tool {position} in the published list is not an object.")
@@ -86,30 +90,43 @@ class McpClient:
             schema = tool.get("inputSchema")
             if not isinstance(name, str) or not name.strip():
                 raise McpError(f"Tool {position} has no usable name.")
+            if name in names:
+                raise McpError(f"Tool {name!r} was published more than once.")
             if not isinstance(description, str):
                 raise McpError(f"Tool {name!r} has no text description.")
             if not isinstance(schema, Mapping):
                 raise McpError(f"Tool {name!r} has no object input schema.")
+            copied_schema = dict(schema)
+            try:
+                # Function definitions cross a JSON API boundary.  Catch a
+                # non-JSON value now, close to the faulty MCP publication,
+                # instead of allowing model-client serialization to abort the
+                # run with an opaque error.  NaN and infinity are excluded
+                # because they are Python extensions, not JSON values.
+                json.dumps(copied_schema, allow_nan=False)
+            except (TypeError, ValueError) as invalid_schema:
+                raise McpError(
+                    f"Tool {name!r} has an input schema that is not JSON: "
+                    f"{invalid_schema}"
+                ) from invalid_schema
+            names.add(name)
             # Keep an independent top-level mapping rather than retaining the
             # server response object.
             descriptions.append(
                 ToolDescription(
                     name=name,
                     description=description,
-                    input_schema=dict(schema),
+                    input_schema=copied_schema,
                 )
             )
         return tuple(descriptions)
 
     def call(self, name: str, arguments: Mapping[str, Any]) -> ToolOutcome:
-        """Call one tool and return what it produced.
+        """Call one tool and return what it produced, and whether it refused.
 
         Args:
             name: Name of the tool to call.
             arguments: The arguments to call it with.
-
-        Returns:
-            The tool's text output, and whether the tool refused the work.
 
         Raises:
             McpError: If the server refuses the call itself, as opposed to the

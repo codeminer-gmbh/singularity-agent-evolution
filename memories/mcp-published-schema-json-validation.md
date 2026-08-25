@@ -1,0 +1,1 @@
+`McpClient.list_tools()` now rejects duplicate tool names and schemas that cannot cross a strict JSON boundary (including NaN/infinity). Validate these at publication time so a malformed/custom MCP capability becomes a recoverable `McpError`, rather than an opaque model-client serialization failure later.
