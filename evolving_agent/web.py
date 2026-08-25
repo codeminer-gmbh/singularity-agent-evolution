@@ -20,6 +20,8 @@ _MAX_DOWNLOAD_BYTES = 2_000_000
 _DEFAULT_CHARACTERS = 20_000
 _MAX_REDIRECTS = 5
 _USER_AGENT = "EvolvingAgent/1.0 (bounded text fetcher)"
+# A named endpoint also makes the parser testable against a local HTTP server.
+_SEARCH_ENDPOINT = "https://www.bing.com/search"
 _TEXT_TYPES = (
     "application/json",
     "application/ld+json",
@@ -308,6 +310,78 @@ class _BingResults(HTMLParser):
             self._snippet_parts.append(data)
 
 
+class _DuckDuckGoResults(HTMLParser):
+    """Extract results from DuckDuckGo's lightweight HTML response.
+
+    This also provides a useful fallback for compatible search frontends.  The
+    title and snippet need not share a container, so a new title commits the
+    previous pending result.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: list[SearchResult] = []
+        self._in_title = False
+        self._in_snippet = False
+        self._title_parts: list[str] = []
+        self._snippet_parts: list[str] = []
+        self._url = ""
+
+    def _commit(self) -> None:
+        title = re.sub(r"\s+", " ", "".join(self._title_parts)).strip()
+        snippet = re.sub(r"\s+", " ", "".join(self._snippet_parts)).strip()
+        if title and self._url:
+            direct = _direct_duckduckgo_url(self._url)
+            try:
+                _validate_url(direct)
+            except WebFetchError:
+                pass
+            else:
+                self.results.append(SearchResult(title, direct, snippet))
+        self._title_parts = []
+        self._snippet_parts = []
+        self._url = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
+        classes = set((values.get("class") or "").split())
+        if tag == "a" and "result__a" in classes:
+            self._commit()
+            self._url = values.get("href") or ""
+            self._in_title = True
+        elif tag in {"a", "div"} and "result__snippet" in classes and self._url:
+            self._in_snippet = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._in_title:
+            self._in_title = False
+        if tag in {"a", "div"} and self._in_snippet:
+            self._in_snippet = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self._title_parts.append(data)
+        elif self._in_snippet:
+            self._snippet_parts.append(data)
+
+    def close(self) -> None:
+        super().close()
+        self._commit()
+
+
+def _direct_duckduckgo_url(url: str) -> str:
+    """Return a direct URL from DuckDuckGo's ``uddg`` redirect parameter."""
+    try:
+        parsed = urlsplit(url if not url.startswith("//") else "https:" + url)
+        target = parse_qs(parsed.query).get("uddg", [""])[0]
+        if target:
+            _validate_url(target)
+            return target
+    except (ValueError, WebFetchError):
+        pass
+    return url if not url.startswith("//") else "https:" + url
+
+
 def _direct_bing_url(url: str) -> str:
     """Decode Bing's documented-in-HTML `u=a1<base64>` redirect when possible."""
     try:
@@ -344,7 +418,8 @@ def web_search(
     if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or not 1 <= timeout_seconds <= 60:
         raise WebFetchError("timeout_seconds must be an integer between 1 and 60")
 
-    url = "https://www.bing.com/search?q=" + quote_plus(query.strip()) + "&setlang=en-US&cc=US"
+    separator = "&" if "?" in _SEARCH_ENDPOINT else "?"
+    url = _SEARCH_ENDPOINT + separator + "q=" + quote_plus(query.strip()) + "&setlang=en-US&cc=US"
     redirects = _Redirects()
     request = Request(url, headers={
         "User-Agent": _USER_AGENT,
@@ -372,14 +447,30 @@ def web_search(
         reason = getattr(exc, "reason", exc)
         raise WebFetchError(f"could not reach search backend: {reason}") from exc
 
-    parser = _BingResults()
+    # Backends occasionally change between their desktop and lightweight HTML
+    # layouts.  Parse both known semantic layouts rather than coupling discovery
+    # to a single set of CSS classes.
+    candidates: list[SearchResult] = []
     try:
-        parser.feed(decoded)
-        parser.close()
+        for parser in (_BingResults(), _DuckDuckGoResults()):
+            parser.feed(decoded)
+            parser.close()
+            candidates.extend(parser.results)
     except Exception as exc:
         raise WebFetchError(f"could not parse search results: {exc}") from exc
-    if not parser.results:
+
+    results: list[SearchResult] = []
+    seen: set[str] = set()
+    for result in candidates:
+        try:
+            _validate_url(result.url)
+        except WebFetchError:
+            continue
+        if result.url not in seen:
+            seen.add(result.url)
+            results.append(result)
+    if not results:
         raise WebFetchError(
             "search backend returned no recognizable results (it may be blocking automated traffic)"
         )
-    return tuple(parser.results[:max_results])
+    return tuple(results[:max_results])

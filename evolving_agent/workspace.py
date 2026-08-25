@@ -332,6 +332,91 @@ class Workspace:
             ) from unwritable
         return count, written
 
+    def replace_text_batch(
+        self,
+        edits: tuple[tuple[str, str, str, bool], ...],
+    ) -> tuple[int, int, int]:
+        """Preflight and apply several exact-text edits as one transaction.
+
+        Edits are simulated in order, including multiple edits to the same file,
+        before any file is changed.  Thus one stale or ambiguous excerpt leaves
+        the entire workspace untouched.  Each destination is then replaced with
+        an atomic single-file write; an unexpected commit failure restores files
+        already committed before reporting the error.
+
+        Returns:
+            The distinct file count, total replacement count, and final byte count.
+        """
+        if not edits:
+            raise WorkspaceError("At least one text edit is required.")
+
+        # Values are [caller-facing path, original text, current simulated text].
+        prepared: dict[Path, list[str]] = {}
+        total_replacements = 0
+        for index, (relative_path, old_text, new_text, replace_all) in enumerate(edits, 1):
+            if not old_text:
+                raise WorkspaceError(f"Edit {index}: the text to replace must not be empty.")
+            path = self.resolve(relative_path)
+            if path not in prepared:
+                if not path.is_file():
+                    raise WorkspaceError(
+                        f"Edit {index}: {relative_path!r} is not a file in the workspace."
+                    )
+                try:
+                    original = path.read_text(encoding="utf-8")
+                except (OSError, UnicodeError) as unreadable:
+                    raise WorkspaceError(
+                        f"Edit {index}: {relative_path!r} could not be read as UTF-8 text: {unreadable}"
+                    ) from unreadable
+                prepared[path] = [relative_path, original, original]
+
+            current = prepared[path][2]
+            occurrences = current.count(old_text)
+            if occurrences == 0:
+                raise WorkspaceError(
+                    f"Edit {index}: the requested old text was not found in {relative_path!r}; "
+                    "no edits were applied. Read the current file and retry with an exact excerpt."
+                )
+            if occurrences > 1 and not replace_all:
+                raise WorkspaceError(
+                    f"Edit {index}: the requested old text occurs {occurrences} times in "
+                    f"{relative_path!r}; no edits were applied. Include more context or set "
+                    "replace_all to true."
+                )
+            count = occurrences if replace_all else 1
+            prepared[path][2] = current.replace(
+                old_text, new_text, -1 if replace_all else 1
+            )
+            total_replacements += count
+
+        encoded: dict[Path, bytes] = {}
+        try:
+            for path, (_, _, updated) in prepared.items():
+                encoded[path] = updated.encode("utf-8")
+        except UnicodeEncodeError as unencodable:
+            raise WorkspaceError(f"Batch edits could not be encoded as UTF-8: {unencodable}") from unencodable
+
+        committed: list[Path] = []
+        try:
+            for path, content in encoded.items():
+                _replace_text_atomically(path, content)
+                committed.append(path)
+        except (OSError, WorkspaceError) as unwritable:
+            rollback_errors: list[str] = []
+            for path in reversed(committed):
+                try:
+                    _replace_text_atomically(path, prepared[path][1].encode("utf-8"))
+                except (OSError, WorkspaceError) as rollback_error:
+                    rollback_errors.append(f"{prepared[path][0]}: {rollback_error}")
+            detail = ""
+            if rollback_errors:
+                detail = " Rollback also failed for " + "; ".join(rollback_errors) + "."
+            raise WorkspaceError(
+                f"Batch edits could not be committed: {unwritable}.{detail}"
+            ) from unwritable
+
+        return len(prepared), total_replacements, sum(map(len, encoded.values()))
+
     def search_text(
         self,
         query: str,

@@ -197,6 +197,51 @@ class WorkspaceTools:
                 },
             ),
             ToolDefinition(
+                name="apply_edits",
+                description=(
+                    "Apply up to 50 exact-text edits across multiple existing UTF-8 files "
+                    "as one preflighted transaction. Edits run in order, so later edits may "
+                    "target text created by earlier ones. If any excerpt is stale or ambiguous, "
+                    "nothing is written. Prefer this for coherent multi-file changes."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "edits": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 50,
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "properties": {
+                                    "path": {
+                                        "type": "string",
+                                        "description": "Path relative to the workspace root.",
+                                    },
+                                    "old_text": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "description": "Exact existing text to replace.",
+                                    },
+                                    "new_text": {
+                                        "type": "string",
+                                        "description": "Replacement text; may be empty.",
+                                    },
+                                    "replace_all": {
+                                        "type": "boolean",
+                                        "default": False,
+                                        "description": "Replace every occurrence in the current simulated file.",
+                                    },
+                                },
+                                "required": ["path", "old_text", "new_text"],
+                            },
+                        }
+                    },
+                    "required": ["edits"],
+                },
+            ),
+            ToolDefinition(
                 name="edit_file",
                 description=(
                     "Edit an existing UTF-8 text file by replacing an exact excerpt. "
@@ -292,6 +337,7 @@ class WorkspaceTools:
             "fetch_url": self._fetch_url,
             "read_file": self._read_file,
             "write_file": self._write_file,
+            "apply_edits": self._apply_edits,
             "edit_file": self._edit_file,
             "delete_path": self._delete_path,
             "run_command": self._run_command,
@@ -393,6 +439,37 @@ class WorkspaceTools:
             path, _text_argument(arguments, "content", allow_empty=True)
         )
         return f"Wrote {written} bytes to {path}."
+
+    def _apply_edits(self, arguments: Mapping[str, Any]) -> str:
+        """Preflight and commit a coherent group of guarded text edits."""
+        raw_edits = arguments.get("edits")
+        if not isinstance(raw_edits, list) or not 1 <= len(raw_edits) <= 50:
+            raise ToolFailureError("'edits' must be an array containing 1 to 50 edits.")
+        edits: list[tuple[str, str, str, bool]] = []
+        allowed = {"path", "old_text", "new_text", "replace_all"}
+        for index, raw_edit in enumerate(raw_edits, 1):
+            if not isinstance(raw_edit, Mapping):
+                raise ToolFailureError(f"Edit {index} must be an object.")
+            unknown = set(raw_edit) - allowed
+            if unknown:
+                names = ", ".join(sorted(str(field) for field in unknown))
+                raise ToolFailureError(f"Edit {index} has unknown field(s): {names}.")
+            try:
+                path = _text_argument(raw_edit, "path")
+                old_text = _text_argument(raw_edit, "old_text")
+                new_text = _text_argument(raw_edit, "new_text", allow_empty=True)
+                replace_all = _boolean_argument(raw_edit, "replace_all", default=False)
+            except ToolFailureError as malformed:
+                raise ToolFailureError(f"Edit {index}: {malformed}") from malformed
+            edits.append((path, old_text, new_text, replace_all))
+
+        file_count, replacement_count, byte_count = self._workspace.replace_text_batch(
+            tuple(edits)
+        )
+        return (
+            f"Applied {len(edits)} edits ({replacement_count} replacements) to "
+            f"{file_count} files; final content is {byte_count} bytes."
+        )
 
     def _edit_file(self, arguments: Mapping[str, Any]) -> str:
         """Apply one guarded exact-text edit and report its result."""
