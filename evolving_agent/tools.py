@@ -24,6 +24,7 @@ from evolving_agent.data_query import query_data
 from evolving_agent.images import ImageError, inspect_raster, render_raster_view
 from evolving_agent.patches import PatchError, prepare_unified_diff
 from evolving_agent.pdf_images import PdfImageError, extract_pdf_image
+from evolving_agent.package_images import PackageImageError, extract_package_image
 from evolving_agent.web import WebFetchError, download_url, fetch_url, web_search
 from evolving_agent.workspace import (
     DiffKind,
@@ -225,6 +226,43 @@ class WorkspaceTools:
                             "minimum": 1,
                             "default": 1,
                             "description": "1-based inspectable embedded image; defaults to 1.",
+                        },
+                    },
+                    "required": ["path"],
+                },
+            ),
+            ToolDefinition(
+                name="inspect_document_image",
+                description=(
+                    "Visually inspect raster media embedded in a DOCX, PPTX, XLSX, EPUB, "
+                    "or OpenDocument package without extracting files. Useful for slide "
+                    "artwork, document diagrams, photographs, and spreadsheet artwork that "
+                    "text extraction cannot convey. Images use stable 1-based media order; "
+                    "the result names the package member and referencing document parts."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Packaged document path relative to the workspace.",
+                        },
+                        "image_index": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "default": 1,
+                            "description": "1-based embedded raster image; defaults to 1.",
+                        },
+                        "x": {"type": "integer", "minimum": 0, "description": "Crop left edge in source pixels."},
+                        "y": {"type": "integer", "minimum": 0, "description": "Crop top edge in source pixels."},
+                        "width": {"type": "integer", "minimum": 1, "description": "Crop width in source pixels."},
+                        "height": {"type": "integer", "minimum": 1, "description": "Crop height in source pixels."},
+                        "max_dimension": {
+                            "type": "integer",
+                            "minimum": 64,
+                            "maximum": 2048,
+                            "default": 2048,
+                            "description": "Longest side of a cropped/resized view; defaults to 2048.",
                         },
                     },
                     "required": ["path"],
@@ -770,6 +808,7 @@ class WorkspaceTools:
             "code_map": self._code_map,
             "inspect_image": self._inspect_image,
             "inspect_pdf_image": self._inspect_pdf_image,
+            "inspect_document_image": self._inspect_document_image,
             "inspect_data": self._inspect_data,
             "query_data": self._query_data,
             "search_files": self._search_files,
@@ -803,6 +842,7 @@ class WorkspaceTools:
             PatchError,
             ImageError,
             PdfImageError,
+            PackageImageError,
             DataError,
         ) as refused:
             raise ToolFailureError(str(refused)) from refused
@@ -824,6 +864,76 @@ class WorkspaceTools:
             description=(
                 f"PDF image {image.index}/{image.total} from object {image.object_number}: "
                 f"{image.width}x{image.height}, {image.mime_type}.{navigation}"
+            ),
+        )
+
+    def _inspect_document_image(self, arguments: Mapping[str, Any]) -> ImageResult:
+        """Return one raster media member from a ZIP-based document."""
+        path = _text_argument(arguments, "path")
+        index = _optional_positive_integer(arguments, "image_index") or 1
+        data = self._workspace.read_bytes(path, max_bytes=32_000_000)
+        image = extract_package_image(data, path, index)
+        navigation = (
+            f" Call again with image_index={index + 1} for the next image."
+            if index < image.total
+            else " This is the last raster image."
+        )
+        references = (
+            "; referenced by " + ", ".join(image.referenced_by)
+            if image.referenced_by
+            else "; no source-part relationship was found"
+        )
+        if image.reference_scan_limited:
+            references += " (relationship scan was bounded and may be incomplete)"
+        ignored = (
+            f"; {image.ignored_media} unsupported media member(s) ignored"
+            if image.ignored_media
+            else ""
+        )
+        animation = ", animated" if image.animated else ""
+
+        crop_names = ("x", "y", "width", "height")
+        supplied = [name for name in crop_names if name in arguments]
+        if supplied and len(supplied) != len(crop_names):
+            missing = ", ".join(name for name in crop_names if name not in arguments)
+            raise ToolFailureError(
+                f"image crops require x, y, width, and height together; missing {missing}"
+            )
+        crop = None
+        if supplied:
+            crop = tuple(
+                _required_nonnegative_integer(arguments, name)
+                if name in {"x", "y"}
+                else _required_positive_integer(arguments, name)
+                for name in crop_names
+            )
+        requested_max = arguments.get("max_dimension")
+        if requested_max is not None:
+            maximum = _required_positive_integer(arguments, "max_dimension")
+            if not 64 <= maximum <= 2048:
+                raise ToolFailureError("'max_dimension' must be between 64 and 2048.")
+        else:
+            maximum = 2048
+        transformed = crop is not None or requested_max is not None
+        if transformed:
+            viewed = render_raster_view(
+                image.data, inspect_raster(image.data), crop=crop, max_dimension=maximum
+            )
+            view_detail = (
+                f"; crop x={crop[0]}, y={crop[1]}, width={crop[2]}, height={crop[3]} returned as PNG"
+                if crop is not None
+                else "; bounded overview returned as PNG"
+            )
+        else:
+            viewed = image.data
+            view_detail = ""
+        return ImageResult(
+            data=viewed,
+            mime_type="image/png" if transformed else image.mime_type,
+            description=(
+                f"Document image {image.index}/{image.total} from {image.member!r}: "
+                f"{image.width}x{image.height}{animation}, {image.mime_type}"
+                f"{view_detail}{references}{ignored}.{navigation}"
             ),
         )
 

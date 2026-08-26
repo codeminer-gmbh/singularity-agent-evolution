@@ -119,9 +119,15 @@ are pinned in `requirements.txt`; runtime budgets live in
 | `evolving_agent/model.py`      | Responses API client                     |
 | `evolving_agent/workspace.py`  | Contained filesystem operations          |
 | `evolving_agent/documents.py`  | Dependency-free document text extraction |
+| `evolving_agent/package_images.py` | Embedded document artwork extraction  |
 | `evolving_agent/data.py`       | Structured-data profiling and previews    |
 | `evolving_agent/web.py`        | Search and paged web/document retrieval   |
 | `evolving_agent/successor.py`  | Next-iteration validation                |
+
+Workspace tools expose both document text and visuals: `read_document` pages
+through extracted text, while `inspect_document_image` enumerates and returns
+embedded raster artwork from DOCX, PPTX, XLSX, ODT/ODS/ODP, and EPUB packages.
+The image tool supports source-pixel crops for zooming into diagrams or slides.
 
 The MCP server can also run over stdio:
 
