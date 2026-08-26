@@ -21,6 +21,7 @@ from evolving_agent.commands import CommandRunner
 from evolving_agent.documents import DocumentError, extract_document, page_text
 from evolving_agent.data import DataError, inspect_data
 from evolving_agent.images import ImageError, inspect_raster, render_raster_view
+from evolving_agent.pdf_images import PdfImageError, extract_pdf_page_image
 from evolving_agent.patches import PatchError, prepare_unified_diff
 from evolving_agent.web import WebFetchError, download_url, fetch_url, web_search
 from evolving_agent.workspace import (
@@ -38,6 +39,7 @@ _MAX_COMMAND_STDIN_CHARACTERS = 250_000
 _MAX_COMMAND_ENVIRONMENT_VARIABLES = 100
 _MAX_COMMAND_ENVIRONMENT_CHARACTERS = 64_000
 _MAX_IMAGE_BYTES = 10_000_000
+_MAX_PDF_BYTES = 32_000_000
 _MAX_DATA_BYTES = 32_000_000
 _MAX_DIFF_CHARACTERS = 12_000
 
@@ -200,6 +202,32 @@ class WorkspaceTools:
                         },
                     },
                     "required": ["path"],
+                },
+            ),
+            ToolDefinition(
+                name="inspect_pdf_page",
+                description=(
+                    "Show an image-based/scanned PDF page to the model by extracting its "
+                    "dominant embedded raster. Use this when read_document reports no text, "
+                    "or to inspect page layouts and scanned forms. Supports JPEG and common "
+                    "8-bit Flate page images; this is not a vector PDF renderer. Optional crop "
+                    "coordinates use source-image pixels and must be supplied together."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "PDF path relative to the workspace."},
+                        "page_number": {"type": "integer", "minimum": 1, "description": "1-based page number."},
+                        "x": {"type": "integer", "minimum": 0, "description": "Crop left edge in page-image pixels."},
+                        "y": {"type": "integer", "minimum": 0, "description": "Crop top edge in page-image pixels."},
+                        "width": {"type": "integer", "minimum": 1, "description": "Crop width in pixels."},
+                        "height": {"type": "integer", "minimum": 1, "description": "Crop height in pixels."},
+                        "max_dimension": {
+                            "type": "integer", "minimum": 64, "maximum": 2048, "default": 2048,
+                            "description": "Longest side of returned view; defaults to 2048."
+                        },
+                    },
+                    "required": ["path", "page_number"],
                 },
             ),
             ToolDefinition(
@@ -715,6 +743,7 @@ class WorkspaceTools:
             "list_files": self._list_files,
             "code_map": self._code_map,
             "inspect_image": self._inspect_image,
+            "inspect_pdf_page": self._inspect_pdf_page,
             "inspect_data": self._inspect_data,
             "search_files": self._search_files,
             "workspace_diff": self._workspace_diff,
@@ -746,6 +775,7 @@ class WorkspaceTools:
             ArchiveError,
             PatchError,
             ImageError,
+            PdfImageError,
             DataError,
         ) as refused:
             raise ToolFailureError(str(refused)) from refused
@@ -801,6 +831,47 @@ class WorkspaceTools:
             f"Workspace image {path!r}: {info.width}x{info.height}{animation}{detail} "
             f"returned as {'PNG view' if transformed else info.mime_type} "
             f"({len(viewed)} bytes).",
+        )
+
+    def _inspect_pdf_page(self, arguments: Mapping[str, Any]) -> ImageResult:
+        """Return a scanned/image-based PDF page as bounded multimodal content."""
+        path = _text_argument(arguments, "path")
+        page_number = _required_positive_integer(arguments, "page_number")
+        maximum = _optional_positive_integer(arguments, "max_dimension", maximum=2048) or 2048
+        if maximum < 64:
+            raise ToolFailureError("'max_dimension' must be between 64 and 2048.")
+        crop_names = ("x", "y", "width", "height")
+        supplied = [name for name in crop_names if name in arguments]
+        if supplied and len(supplied) != len(crop_names):
+            missing = ", ".join(name for name in crop_names if name not in arguments)
+            raise ToolFailureError(
+                f"PDF page crops require x, y, width, and height together; missing {missing}"
+            )
+        crop = None
+        if supplied:
+            crop = tuple(
+                _required_nonnegative_integer(arguments, name)
+                if name in {"x", "y"}
+                else _required_positive_integer(arguments, name)
+                for name in crop_names
+            )
+        data = self._workspace.read_bytes(path, max_bytes=_MAX_PDF_BYTES)
+        page = extract_pdf_page_image(data, page_number, path)
+        info = inspect_raster(page.data)
+        viewed = render_raster_view(page.data, info, crop=crop, max_dimension=maximum)
+        detail = (
+            f" crop x={crop[0]}, y={crop[1]}, width={crop[2]}, height={crop[3]};"
+            if crop is not None else " overview;"
+        )
+        plural = "s" if page.image_count != 1 else ""
+        viewed_info = inspect_raster(viewed)
+        return ImageResult(
+            viewed,
+            viewed_info.mime_type,
+            f"PDF {path!r} page {page_number}: dominant {page.width}x{page.height} "
+            f"{page.source_filter} raster among {page.image_count} candidate{plural};{detail} "
+            f"returned as {viewed_info.mime_type.removeprefix('image/').upper()} view "
+            f"({len(viewed)} bytes)."
         )
 
     def _inspect_data(self, arguments: Mapping[str, Any]) -> str:
