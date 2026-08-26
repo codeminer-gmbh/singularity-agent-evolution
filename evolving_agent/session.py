@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from evolving_agent.mcp_client import McpError, ToolDescription, ToolImage, ToolOutcome
-from evolving_agent.model import ModelReply, ToolCall, tool_schemas
+from evolving_agent.model import ModelReply, ModelUnavailableError, ToolCall, tool_schemas
 
 _LOG = logging.getLogger(__name__)
 
@@ -80,6 +80,7 @@ class SessionOutcome:
     steps: int
     reason: str
     conversation: tuple[Mapping[str, Any], ...] = ()
+    dependency_error: str | None = None
 
 
 class Deadline:
@@ -119,7 +120,24 @@ class ToolAgentSession:
             if self._deadline.expired():
                 return self._stopped(conversation, steps, "the time budget ran out")
             steps += 1
-            reply = self._model.reply(conversation=_recent(conversation), tools=self._schemas)
+            try:
+                reply = self._model.reply(
+                    conversation=_recent(conversation), tools=self._schemas
+                )
+            except ModelUnavailableError as unavailable:
+                # Preserve work and evidence from earlier exchanges. In probe
+                # mode the caller gets one tool-free final-answer attempt; in
+                # improvement mode validation can still keep good edits or
+                # open a focused repair round. Letting this escape used to
+                # discard a probe's researched conversation because a single
+                # later request failed, despite the outer-runtime buffer
+                # reserved specifically for a final exchange.
+                return self._stopped(
+                    conversation,
+                    steps,
+                    "the model exchange failed",
+                    dependency_error=str(unavailable),
+                )
             invalid_reply = _reply_problem(reply)
             if invalid_reply is not None:
                 # ModelClient already validates provider output, but the
@@ -160,9 +178,23 @@ class ToolAgentSession:
             reason = "the time budget ran out"
         return self._stopped(conversation, steps, reason)
 
-    def _stopped(self, conversation: list[dict[str, Any]], steps: int, reason: str) -> SessionOutcome:
+    def _stopped(
+        self,
+        conversation: list[dict[str, Any]],
+        steps: int,
+        reason: str,
+        *,
+        dependency_error: str | None = None,
+    ) -> SessionOutcome:
         _LOG.info("Session stopped after %s steps: %s", steps, reason)
-        return SessionOutcome(False, "", steps, reason, tuple(_recent(conversation)))
+        return SessionOutcome(
+            False,
+            "",
+            steps,
+            reason,
+            tuple(_recent(conversation)),
+            dependency_error,
+        )
 
     def _tool_outputs(self, calls: Sequence[ToolCall]) -> list[ToolObservation]:
         """Execute a provider batch, overlapping only independent observations.
@@ -433,11 +465,31 @@ def _recent(conversation: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     alone exceeds the soft item target; a valid larger request is useful,
     whereas a smaller protocol-invalid request can never recover.
     """
+    return compact_history(
+        conversation,
+        character_limit=_HISTORY_CHARACTER_LIMIT,
+        retain_oversized_newest=True,
+    )
+
+
+def compact_history(
+    conversation: Sequence[Mapping[str, Any]],
+    *,
+    character_limit: int,
+    retain_oversized_newest: bool = False,
+) -> list[dict[str, Any]]:
+    """Return a request-sized history without splitting protocol exchanges.
+
+    This is public for the outer probe recovery path. Normal sessions retain a
+    newest exchange even if it alone exceeds the soft bound, while an emergency
+    retry can drop that exchange: after a provider has already refused a large
+    request, a small valid request is preferable to repeating the same failure.
+    """
     copied = [dict(item) for item in conversation]
     head = copied[:2]
     units = _history_units(copied[2:])
     head_characters = _serialized_characters(head)
-    available_characters = max(0, _HISTORY_CHARACTER_LIMIT - head_characters)
+    available_characters = max(0, character_limit - head_characters)
     retained: list[list[dict[str, Any]]] = []
     used_items = 0
     used_characters = 0
@@ -447,8 +499,9 @@ def _recent(conversation: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             used_items + len(unit) > _HISTORY_LIMIT
             or used_characters + unit_characters > available_characters
         )
-        if retained and would_exceed:
-            break
+        if would_exceed:
+            if retained or not retain_oversized_newest:
+                break
         retained.append(unit)
         used_items += len(unit)
         used_characters += unit_characters

@@ -30,7 +30,7 @@ from evolving_agent.prompts import (
     probe_opening,
     repair_opening,
 )
-from evolving_agent.session import Deadline, SessionOutcome, ToolAgentSession
+from evolving_agent.session import Deadline, SessionOutcome, ToolAgentSession, compact_history
 from evolving_agent.settings import AgentSettings
 from evolving_agent.successor import successor_problems
 from evolving_agent.workspace import Workspace, WorkspaceError
@@ -202,9 +202,14 @@ def _improve(
                 settings.max_steps,
             ),
         )
-        return _repaired(
+        repaired = _repaired(
             workspace, session, deadline, outcome, max_steps=settings.max_steps
-        ), None
+        )
+        # A model outage caught by the session is recoverable: probes receive
+        # one final attempt and improvements still receive validation/repair.
+        # If no repair exchange superseded it, retain the dependency detail so
+        # an unchanged tree is not misleadingly reported as an ordinary run.
+        return repaired, repaired.dependency_error
     except (ModelUnavailableError, McpError) as unavailable:
         _LOG.error("The improvement run could not proceed: %s", unavailable)
         return None, str(unavailable)
@@ -325,6 +330,13 @@ def _final_answer(
             {"role": "system", "content": probe_instructions()},
             {"role": "user", "content": probe_opening(settings.task)},
         ]
+        if outcome.dependency_error:
+            # The ordinary request has already failed. Retry with a history
+            # small enough for narrow-context and strict proxy deployments,
+            # retaining only complete provider/tool exchanges. This also
+            # avoids spending the reserved final call on the same oversized
+            # payload a second time.
+            conversation = compact_history(conversation, character_limit=48_000)
         conversation.append({"role": "user", "content": final_answer_request()})
         reply = model.reply(conversation=conversation)
     except ModelUnavailableError as unreachable:
