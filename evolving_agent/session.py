@@ -47,6 +47,7 @@ _READ_ONLY_TOOLS = frozenset(
         "inspect_image",
         "inspect_data",
         "inspect_pdf_image",
+        "inspect_notebook_image",
         "query_data",
         "search_files",
         "workspace_diff",

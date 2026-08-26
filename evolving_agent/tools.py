@@ -22,6 +22,7 @@ from evolving_agent.documents import DocumentError, extract_document, page_text
 from evolving_agent.data import DataError, inspect_data
 from evolving_agent.data_query import query_data
 from evolving_agent.images import ImageError, inspect_raster, render_raster_view
+from evolving_agent.notebooks import NotebookError, extract_notebook, extract_notebook_image
 from evolving_agent.patches import PatchError, prepare_unified_diff
 from evolving_agent.pdf_images import PdfImageError, extract_pdf_image
 from evolving_agent.web import WebFetchError, download_url, fetch_url, web_search
@@ -549,6 +550,52 @@ class WorkspaceTools:
                 },
             ),
             ToolDefinition(
+                name="inspect_notebook",
+                description=(
+                    "Read a Jupyter .ipynb notebook as ordered markdown/code cells and execution "
+                    "outputs, rather than raw JSON. Text is pageable and visual outputs are indexed "
+                    "for inspect_notebook_image."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Notebook path relative to the workspace root."},
+                        "start_character": {
+                            "type": "integer", "minimum": 1, "default": 1,
+                            "description": "First 1-based extracted character; defaults to 1.",
+                        },
+                        "max_characters": {
+                            "type": "integer", "minimum": 100, "maximum": 10000, "default": 7000,
+                            "description": "Characters to return; defaults to 7000.",
+                        },
+                    },
+                    "required": ["path"],
+                },
+            ),
+            ToolDefinition(
+                name="inspect_notebook_image",
+                description=(
+                    "Visually inspect an embedded PNG, JPEG, GIF, or WebP output from a Jupyter "
+                    "notebook. Images use 1-based cell/output encounter order; the result includes "
+                    "the producing cell's source and total image count."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Notebook path relative to the workspace root."},
+                        "image_index": {
+                            "type": "integer", "minimum": 1, "default": 1,
+                            "description": "1-based visual output; defaults to 1.",
+                        },
+                        "max_dimension": {
+                            "type": "integer", "minimum": 64, "maximum": 2048, "default": 2048,
+                            "description": "Longest side of the returned view; defaults to 2048.",
+                        },
+                    },
+                    "required": ["path"],
+                },
+            ),
+            ToolDefinition(
                 name="inspect_archive",
                 description=(
                     "Safely inspect a ZIP or TAR archive (including compressed TAR). "
@@ -779,6 +826,8 @@ class WorkspaceTools:
             "download_url": self._download_url,
             "read_file": self._read_file,
             "read_document": self._read_document,
+            "inspect_notebook": self._inspect_notebook,
+            "inspect_notebook_image": self._inspect_notebook_image,
             "inspect_archive": self._inspect_archive,
             "write_file": self._write_file,
             "edit_file": self._edit_file,
@@ -804,6 +853,7 @@ class WorkspaceTools:
             ImageError,
             PdfImageError,
             DataError,
+            NotebookError,
         ) as refused:
             raise ToolFailureError(str(refused)) from refused
 
@@ -1202,6 +1252,46 @@ class WorkspaceTools:
             extract_document(data, path),
             start_character=start,
             max_characters=maximum,
+        )
+
+    def _inspect_notebook(self, arguments: Mapping[str, Any]) -> str:
+        """Render and page the semantic contents of a Jupyter notebook."""
+        path = _text_argument(arguments, "path")
+        start = _optional_positive_integer(arguments, "start_character") or 1
+        maximum = _optional_positive_integer(
+            arguments, "max_characters", maximum=10_000
+        ) or 7000
+        if maximum < 100:
+            raise ToolFailureError("'max_characters' must be at least 100.")
+        data = self._workspace.read_bytes(path, max_bytes=32_000_000)
+        return page_text(
+            extract_notebook(data), start_character=start, max_characters=maximum
+        )
+
+    def _inspect_notebook_image(self, arguments: Mapping[str, Any]) -> ImageResult:
+        """Return one notebook display image and its producing code context."""
+        path = _text_argument(arguments, "path")
+        index = _optional_positive_integer(arguments, "image_index") or 1
+        maximum = _optional_positive_integer(
+            arguments, "max_dimension", maximum=2048
+        ) or 2048
+        if maximum < 64:
+            raise ToolFailureError("'max_dimension' must be between 64 and 2048.")
+        data = self._workspace.read_bytes(path, max_bytes=32_000_000)
+        image = extract_notebook_image(data, index, max_dimension=maximum)
+        navigation = (
+            f" Call again with image_index={index + 1} for the next image."
+            if index < image.total else " This is the last inspectable image."
+        )
+        source = image.cell_source
+        if len(source) > 2000:
+            source = source[:2000] + "\n[producing cell source truncated]"
+        return ImageResult(
+            image.data,
+            image.mime_type,
+            f"Notebook image {index}/{image.total} from cell {image.cell_number}, "
+            f"output {image.output_number}: {image.info.width}x{image.info.height}."
+            f"{navigation}\nProducing cell source:\n{source}",
         )
 
     def _inspect_archive(self, arguments: Mapping[str, Any]) -> str:
