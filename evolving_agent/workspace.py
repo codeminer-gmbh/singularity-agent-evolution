@@ -18,6 +18,7 @@ import stat
 import tempfile
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
 _PARENT_SEGMENT = ".."
@@ -240,6 +241,50 @@ class Workspace:
             if len(found) == _MAX_LISTED_FILES:
                 break
         return tuple(found)
+
+    def matching_entries(
+        self,
+        relative_path: str = ".",
+        *,
+        recursive: bool = True,
+        pattern: str | None = None,
+    ) -> Iterator[FileEntry]:
+        """Yield files under one path, optionally filtered by a shell pattern.
+
+        Unlike :meth:`entries`, this iterator is not silently capped. The tool
+        layer uses it to implement explicit result pagination. ``pattern`` is
+        matched against each path relative to the requested directory (or the
+        file name when the requested path is itself a file). Symbolic links
+        and generated metadata retain :meth:`iter_entries`' exclusion rules.
+        """
+        scope = self.resolve(relative_path)
+        if not scope.exists():
+            raise WorkspaceError(f"{relative_path!r} does not exist in the workspace.")
+        if not scope.is_file() and not scope.is_dir():
+            raise WorkspaceError(
+                f"{relative_path!r} is not a regular file or directory in the workspace."
+            )
+
+        root = self._root.resolve()
+        scope_relative = scope.relative_to(root).as_posix()
+        scope_is_file = scope.is_file()
+        prefix = "" if scope_relative == "." else f"{scope_relative}/"
+        for entry in self.iter_entries():
+            if scope_is_file:
+                if entry.relative_path != scope_relative:
+                    continue
+                candidate = PurePosixPath(entry.relative_path).name
+            else:
+                if prefix and not entry.relative_path.startswith(prefix):
+                    continue
+                candidate = (
+                    entry.relative_path[len(prefix) :] if prefix else entry.relative_path
+                )
+                if not recursive and "/" in candidate:
+                    continue
+            if pattern is not None and not fnmatchcase(candidate, pattern):
+                continue
+            yield entry
 
     def is_empty(self) -> bool:
         """Report whether the tree holds no file worth improving on."""

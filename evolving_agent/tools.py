@@ -73,10 +73,48 @@ class WorkspaceTools:
             ToolDefinition(
                 name="list_files",
                 description=(
-                    "List every file in the workspace with its size in bytes. "
-                    "Takes no arguments."
+                    "List workspace files with sizes. Supports a file or directory scope, "
+                    "recursive or immediate-only listing, shell-style filtering, and "
+                    "result pagination; call again with next_start when more results exist."
                 ),
-                input_schema={"type": "object", "properties": {}, "required": []},
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "File or directory to list; defaults to the workspace root.",
+                            "default": ".",
+                        },
+                        "recursive": {
+                            "type": "boolean",
+                            "description": "Include all descendants; defaults to true.",
+                            "default": True,
+                        },
+                        "pattern": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": (
+                                "Optional case-sensitive shell pattern matched against paths "
+                                "relative to the requested directory (for example '*.py' or "
+                                "'tests/test_*.py')."
+                            ),
+                        },
+                        "start": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "First 1-based matching result; defaults to 1.",
+                            "default": 1,
+                        },
+                        "max_results": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 500,
+                            "description": "Maximum files to return; defaults to 200.",
+                            "default": 200,
+                        },
+                    },
+                    "required": [],
+                },
             ),
             ToolDefinition(
                 name="inspect_image",
@@ -551,20 +589,47 @@ class WorkspaceTools:
         )
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
-        """Return the workspace's files, one per line, with their sizes."""
-        del arguments
-        entries = self._workspace.entries()
-        if not entries:
-            return "The workspace is empty."
-        listing = "\n".join(
-            f"{entry.relative_path} ({entry.byte_size} bytes)" for entry in entries
+        """Return a filterable, explicitly paginated workspace listing."""
+        path = arguments.get("path", ".")
+        if not isinstance(path, str) or not path.strip():
+            raise ToolFailureError("'path' must be a non-blank string when supplied.")
+        recursive = _boolean_argument(arguments, "recursive", default=True)
+        pattern = _optional_text_argument(arguments, "pattern")
+        start = _optional_positive_integer(arguments, "start") or 1
+        maximum = _optional_positive_integer(
+            arguments, "max_results", maximum=500
+        ) or 200
+
+        entries = self._workspace.matching_entries(
+            path, recursive=recursive, pattern=pattern
         )
-        if len(listing) <= _MAX_LISTING_CHARACTERS:
-            return listing
-        return (
-            f"{listing[:_MAX_LISTING_CHARACTERS]}\n"
-            f"... [truncated at {_MAX_LISTING_CHARACTERS} characters]"
-        )
+        # Skip against the filtered stream so the continuation token remains
+        # stable for identical workspace contents and arguments.
+        for _ in range(start - 1):
+            if next(entries, None) is None:
+                return f"No matching files at result {start}. [end of results]"
+
+        lines: list[str] = []
+        has_more = False
+        for entry in entries:
+            line = f"{entry.relative_path} ({entry.byte_size} bytes)"
+            if len(lines) == maximum:
+                has_more = True
+                break
+            prospective_size = sum(len(item) + 1 for item in lines) + len(line)
+            if prospective_size > _MAX_LISTING_CHARACTERS:
+                has_more = True
+                break
+            lines.append(line)
+
+        if not lines:
+            return "No matching files. [end of results]"
+        end = start + len(lines) - 1
+        if has_more:
+            footer = f"[showing results {start}-{end}; next_start={end + 1}]"
+        else:
+            footer = f"[showing results {start}-{end}; end of results]"
+        return "\n".join((*lines, footer))
 
     def _search_files(self, arguments: Mapping[str, Any]) -> str:
         """Return bounded literal matches with source locations."""
