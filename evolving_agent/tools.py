@@ -26,6 +26,7 @@ from evolving_agent.documents import (
 )
 from evolving_agent.data import DataError, inspect_data
 from evolving_agent.data_query import query_data
+from evolving_agent.document_images import DocumentImageError, extract_document_image
 from evolving_agent.images import ImageError, inspect_raster, render_raster_view
 from evolving_agent.notebooks import NotebookError, extract_notebook, extract_notebook_image
 from evolving_agent.patches import PatchError, prepare_unified_diff
@@ -225,6 +226,31 @@ class WorkspaceTools:
                         "path": {
                             "type": "string",
                             "description": "PDF path relative to the workspace.",
+                        },
+                        "image_index": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "default": 1,
+                            "description": "1-based inspectable embedded image; defaults to 1.",
+                        },
+                    },
+                    "required": ["path"],
+                },
+            ),
+            ToolDefinition(
+                name="inspect_document_image",
+                description=(
+                    "Visually inspect an embedded raster image from a DOCX, PPTX, XLSX, "
+                    "EPUB, or OpenDocument file without extracting it. Use this for photos, "
+                    "charts, and slide diagrams that read_document cannot interpret. Images "
+                    "use 1-based package order; the result reports the total and member name."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Packaged document path relative to the workspace.",
                         },
                         "image_index": {
                             "type": "integer",
@@ -835,6 +861,7 @@ class WorkspaceTools:
             "code_map": self._code_map,
             "inspect_image": self._inspect_image,
             "inspect_pdf_image": self._inspect_pdf_image,
+            "inspect_document_image": self._inspect_document_image,
             "inspect_data": self._inspect_data,
             "query_data": self._query_data,
             "search_files": self._search_files,
@@ -870,6 +897,7 @@ class WorkspaceTools:
             PatchError,
             ImageError,
             PdfImageError,
+            DocumentImageError,
             DataError,
             NotebookError,
         ) as refused:
@@ -892,6 +920,28 @@ class WorkspaceTools:
             description=(
                 f"PDF image {image.index}/{image.total} from object {image.object_number}: "
                 f"{image.width}x{image.height}, {image.mime_type}.{navigation}"
+            ),
+        )
+
+    def _inspect_document_image(self, arguments: Mapping[str, Any]) -> ImageResult:
+        """Return one package media image directly as multimodal content."""
+        path = _text_argument(arguments, "path")
+        index = _optional_positive_integer(arguments, "image_index") or 1
+        data = self._workspace.read_bytes(path, max_bytes=64_000_000)
+        image = extract_document_image(data, path, index)
+        navigation = (
+            f" Call again with image_index={index + 1} for the next image."
+            if index < image.total
+            else " This is the last inspectable image."
+        )
+        animation = ", animated" if image.info.animated else ""
+        return ImageResult(
+            data=image.data,
+            mime_type=image.info.mime_type,
+            description=(
+                f"Document image {image.index}/{image.total} from {image.member!r}: "
+                f"{image.info.width}x{image.info.height}{animation}, "
+                f"{image.info.mime_type}.{navigation}"
             ),
         )
 

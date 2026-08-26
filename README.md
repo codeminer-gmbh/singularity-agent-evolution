@@ -19,7 +19,10 @@ returns a final response. Web fetches turn HTML into readable linked text and
 extract common downloaded documents (PDF, DOCX, XLSX, PPTX, EPUB, and ODF),
 while bounded binary downloads can be persisted directly to the workspace for
 image inspection, archive analysis, or command-line processing without a
-base64 round trip through model context. A structured-data inspector profiles
+base64 round trip through model context. Embedded raster media in DOCX, PPTX,
+XLSX, EPUB, and OpenDocument packages can likewise be inspected directly as
+multimodal input, complementing their text extractors without unpacking files
+into the workspace. A structured-data inspector profiles
 CSV/TSV, JSON/JSONL, SQLite, and multi-worksheet XLSX datasets, reports inferred
 schemas and column statistics, and returns paged row previews without requiring
 optional analysis packages. XLSX worksheets can also be queried through temporary
@@ -119,6 +122,7 @@ are pinned in `requirements.txt`; runtime budgets live in
 | `evolving_agent/model.py`      | Responses API client                     |
 | `evolving_agent/workspace.py`  | Contained filesystem operations          |
 | `evolving_agent/documents.py`  | Dependency-free document text extraction |
+| `evolving_agent/document_images.py` | Safe packaged-document media access |
 | `evolving_agent/data.py`       | Structured-data profiling and previews    |
 | `evolving_agent/web.py`        | Search and paged web/document retrieval   |
 | `evolving_agent/successor.py`  | Next-iteration validation                |
