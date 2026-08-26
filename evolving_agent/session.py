@@ -41,7 +41,7 @@ history; reporting the refusal lets the model regroup on the next exchange.
 """
 _MAX_PARALLEL_READS = 8
 _READ_ONLY_TOOLS = frozenset(
-    {"list_files", "inspect_image", "search_files", "web_search", "fetch_url", "read_file", "read_document", "inspect_archive"}
+    {"list_files", "inspect_image", "inspect_data", "inspect_spreadsheet", "search_files", "workspace_diff", "web_search", "fetch_url", "read_file", "read_document", "inspect_archive"}
 )
 """Tools whose calls may safely overlap when a provider requests a batch.
 

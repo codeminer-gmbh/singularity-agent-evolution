@@ -22,6 +22,7 @@ from evolving_agent.documents import DocumentError, extract_document, page_text
 from evolving_agent.data import DataError, inspect_data
 from evolving_agent.images import ImageError, inspect_raster
 from evolving_agent.patches import PatchError, prepare_unified_diff
+from evolving_agent.spreadsheets import SpreadsheetError, inspect_spreadsheet
 from evolving_agent.web import WebFetchError, download_url, fetch_url, web_search
 from evolving_agent.workspace import (
     DiffKind,
@@ -226,6 +227,49 @@ class WorkspaceTools:
                             "maximum": 100,
                             "description": "Preview rows to return; defaults to 20.",
                             "default": 20,
+                        },
+                    },
+                    "required": ["path"],
+                },
+            ),
+            ToolDefinition(
+                name="inspect_spreadsheet",
+                description=(
+                    "Inspect an Excel XLSX-family workbook as rectangular cells. Omit sheet "
+                    "to list sheets and used ranges; then select a sheet by name or 1-based "
+                    "index and page rows/columns. Preserves blanks, formulas, dates, and merges."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "XLSX, XLSM, XLTX, or XLTM path relative to the workspace.",
+                        },
+                        "sheet": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Sheet name or 1-based index; omit to list sheets.",
+                        },
+                        "start_row": {
+                            "type": "integer", "minimum": 1, "default": 1,
+                            "description": "First 1-based worksheet row; defaults to 1.",
+                        },
+                        "max_rows": {
+                            "type": "integer", "minimum": 1, "maximum": 100, "default": 20,
+                            "description": "Rows in the preview; defaults to 20.",
+                        },
+                        "start_column": {
+                            "type": "integer", "minimum": 1, "maximum": 16384, "default": 1,
+                            "description": "First 1-based column (A is 1); defaults to 1.",
+                        },
+                        "max_columns": {
+                            "type": "integer", "minimum": 1, "maximum": 50, "default": 12,
+                            "description": "Columns in the preview; defaults to 12.",
+                        },
+                        "formulas": {
+                            "type": "boolean", "default": True,
+                            "description": "Show formulas with cached results; defaults to true.",
                         },
                     },
                     "required": ["path"],
@@ -703,6 +747,7 @@ class WorkspaceTools:
             "code_map": self._code_map,
             "inspect_image": self._inspect_image,
             "inspect_data": self._inspect_data,
+            "inspect_spreadsheet": self._inspect_spreadsheet,
             "search_files": self._search_files,
             "workspace_diff": self._workspace_diff,
             "web_search": self._web_search,
@@ -734,6 +779,7 @@ class WorkspaceTools:
             PatchError,
             ImageError,
             DataError,
+            SpreadsheetError,
         ) as refused:
             raise ToolFailureError(str(refused)) from refused
 
@@ -770,6 +816,27 @@ class WorkspaceTools:
         if len(result) > 120_000:
             return result[:120_000] + "\n[output truncated; request fewer rows or inspect columns separately]"
         return result
+
+    def _inspect_spreadsheet(self, arguments: Mapping[str, Any]) -> str:
+        """List or page rectangular XLSX worksheet content without executing it."""
+        path = _text_argument(arguments, "path")
+        sheet = _optional_text_argument(arguments, "sheet")
+        start_row = _optional_positive_integer(arguments, "start_row") or 1
+        max_rows = _optional_positive_integer(arguments, "max_rows", maximum=100) or 20
+        start_column = _optional_positive_integer(arguments, "start_column", maximum=16_384) or 1
+        max_columns = _optional_positive_integer(arguments, "max_columns", maximum=50) or 12
+        formulas = _boolean_argument(arguments, "formulas", default=True)
+        data = self._workspace.read_bytes(path, max_bytes=_MAX_DATA_BYTES)
+        return inspect_spreadsheet(
+            data,
+            path,
+            sheet=sheet,
+            start_row=start_row,
+            max_rows=max_rows,
+            start_column=start_column,
+            max_columns=max_columns,
+            formulas=formulas,
+        )
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
         """Return a filterable, explicitly paginated workspace listing."""
