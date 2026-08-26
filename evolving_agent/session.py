@@ -46,6 +46,8 @@ _READ_ONLY_TOOLS = frozenset(
         "code_map",
         "inspect_image",
         "inspect_data",
+        "inspect_pdf_image",
+        "query_data",
         "search_files",
         "workspace_diff",
         "web_search",

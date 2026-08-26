@@ -20,6 +20,7 @@ from evolving_agent.code_map import iter_source_paths, source_symbols
 from evolving_agent.commands import CommandRunner
 from evolving_agent.documents import DocumentError, extract_document, page_text
 from evolving_agent.data import DataError, inspect_data
+from evolving_agent.data_query import query_data
 from evolving_agent.images import ImageError, inspect_raster, render_raster_view
 from evolving_agent.patches import PatchError, prepare_unified_diff
 from evolving_agent.pdf_images import PdfImageError, extract_pdf_image
@@ -269,6 +270,32 @@ class WorkspaceTools:
                         },
                     },
                     "required": ["path"],
+                },
+            ),
+            ToolDefinition(
+                name="query_data",
+                description=(
+                    "Run a bounded read-only SQL query over CSV, TSV, JSON, JSONL, or SQLite data. "
+                    "Delimited/JSON inputs are exposed as table 'data'; SQLite keeps its tables. "
+                    "Useful for filtering, grouping, joins within SQLite files, and exact aggregates."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Dataset path relative to the workspace."},
+                        "query": {"type": "string", "minLength": 1, "description": "One read-only SQLite SELECT or WITH query."},
+                        "format": {
+                            "type": "string",
+                            "enum": ["auto", "csv", "tsv", "json", "jsonl", "sqlite"],
+                            "default": "auto",
+                            "description": "Format override; defaults to auto detection.",
+                        },
+                        "max_rows": {
+                            "type": "integer", "minimum": 1, "maximum": 200, "default": 100,
+                            "description": "Maximum result rows; defaults to 100.",
+                        },
+                    },
+                    "required": ["path", "query"],
                 },
             ),
             ToolDefinition(
@@ -744,6 +771,7 @@ class WorkspaceTools:
             "inspect_image": self._inspect_image,
             "inspect_pdf_image": self._inspect_pdf_image,
             "inspect_data": self._inspect_data,
+            "query_data": self._query_data,
             "search_files": self._search_files,
             "workspace_diff": self._workspace_diff,
             "web_search": self._web_search,
@@ -871,6 +899,18 @@ class WorkspaceTools:
         # Pathological wide rows remain bounded even when each individual value is bounded.
         if len(result) > 120_000:
             return result[:120_000] + "\n[output truncated; request fewer rows or inspect columns separately]"
+        return result
+
+    def _query_data(self, arguments: Mapping[str, Any]) -> str:
+        """Perform bounded SQL analytics without executing workspace code."""
+        path = _text_argument(arguments, "path")
+        query = _text_argument(arguments, "query")
+        format_name = _optional_text_argument(arguments, "format") or "auto"
+        maximum = _optional_positive_integer(arguments, "max_rows", maximum=200) or 100
+        data = self._workspace.read_bytes(path, max_bytes=_MAX_DATA_BYTES)
+        result = query_data(data, path, query, format_name=format_name, max_rows=maximum)
+        if len(result) > 120_000:
+            return result[:120_000] + "\n[output truncated; request fewer rows]"
         return result
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
