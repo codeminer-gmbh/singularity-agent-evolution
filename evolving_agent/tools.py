@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from evolving_agent.archives import ArchiveError, inspect_archive
+from evolving_agent.code_map import iter_python_paths, python_symbols
 from evolving_agent.commands import CommandRunner
 from evolving_agent.documents import DocumentError, extract_document, page_text
 from evolving_agent.images import ImageError, inspect_raster
@@ -24,6 +25,7 @@ from evolving_agent.web import WebFetchError, download_url, fetch_url, web_searc
 from evolving_agent.workspace import ExactTextEdit, Workspace, WorkspaceError
 
 _MAX_LISTING_CHARACTERS = 8_000
+_MAX_CODE_MAP_CHARACTERS = 16_000
 _MAX_BATCH_EDITS = 50
 _MAX_COMMAND_STDIN_CHARACTERS = 250_000
 _MAX_COMMAND_ENVIRONMENT_VARIABLES = 100
@@ -110,6 +112,50 @@ class WorkspaceTools:
                             "minimum": 1,
                             "maximum": 500,
                             "description": "Maximum files to return; defaults to 200.",
+                            "default": 200,
+                        },
+                    },
+                    "required": [],
+                },
+            ),
+            ToolDefinition(
+                name="code_map",
+                description=(
+                    "Map Python structure without executing it. Lists module summaries, "
+                    "classes, functions, methods, async functions, uppercase constants, "
+                    "signatures, source ranges, and short docstrings across a file or tree. "
+                    "Use this first to understand an unfamiliar Python codebase; paginate "
+                    "large results with start."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Python file or directory to map; defaults to the workspace root.",
+                            "default": ".",
+                        },
+                        "pattern": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Optional shell pattern for paths, such as 'src/*.py'.",
+                        },
+                        "query": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Optional case-insensitive filter over rendered symbols.",
+                        },
+                        "start": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "First 1-based matching symbol; defaults to 1.",
+                            "default": 1,
+                        },
+                        "max_results": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 500,
+                            "description": "Maximum symbols to return; defaults to 200.",
                             "default": 200,
                         },
                     },
@@ -542,6 +588,7 @@ class WorkspaceTools:
         """
         handlers = {
             "list_files": self._list_files,
+            "code_map": self._code_map,
             "inspect_image": self._inspect_image,
             "search_files": self._search_files,
             "web_search": self._web_search,
@@ -630,6 +677,64 @@ class WorkspaceTools:
         else:
             footer = f"[showing results {start}-{end}; end of results]"
         return "\n".join((*lines, footer))
+
+    def _code_map(self, arguments: Mapping[str, Any]) -> str:
+        """Return a paginated structural map of Python source without importing it."""
+        path = arguments.get("path", ".")
+        if not isinstance(path, str) or not path.strip():
+            raise ToolFailureError("'path' must be a non-blank string when supplied.")
+        pattern = _optional_text_argument(arguments, "pattern")
+        query = _optional_text_argument(arguments, "query")
+        start = _optional_positive_integer(arguments, "start") or 1
+        maximum = _optional_positive_integer(
+            arguments, "max_results", maximum=500
+        ) or 200
+
+        lines: list[str] = []
+        errors: list[str] = []
+        files = 0
+        matching = 0
+        has_more = False
+        # Reserve room for warnings and a continuation footer. Unlike building a
+        # complete symbol list, this stays bounded even on generated source trees.
+        content_limit = _MAX_CODE_MAP_CHARACTERS - 500
+        stop = False
+        for python_path in iter_python_paths(self._workspace, path, pattern):
+            files += 1
+            symbols, error = python_symbols(self._workspace, python_path)
+            if error:
+                if len(errors) < 10:
+                    errors.append(error)
+                continue
+            for symbol in symbols:
+                line = symbol.render()
+                if query is not None and query.casefold() not in line.casefold():
+                    continue
+                matching += 1
+                if matching < start:
+                    continue
+                addition = len(line) + (1 if lines else 0)
+                if len(lines) >= maximum or sum(map(len, lines)) + len(lines) + addition > content_limit:
+                    has_more = True
+                    stop = True
+                    break
+                lines.append(line)
+            if stop:
+                break
+
+        consumed = len(lines)
+        if not lines:
+            lines.append("No matching Python symbols.")
+        for error in errors:
+            warning = f"[parse warning: {error[:400]}]"
+            if sum(len(line) + 1 for line in lines) + len(warning) < content_limit:
+                lines.append(warning)
+        end = start + consumed - 1
+        if has_more:
+            lines.append(f"[showing symbols {start}-{end}; next_start={end + 1}; parsed {files} files so far]")
+        else:
+            lines.append(f"[showing {consumed} symbols; end of results; parsed {files} files]")
+        return "\n".join(lines)
 
     def _search_files(self, arguments: Mapping[str, Any]) -> str:
         """Return bounded literal matches with source locations."""
