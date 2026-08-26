@@ -233,9 +233,9 @@ class WorkspaceTools:
             ToolDefinition(
                 name="inspect_data",
                 description=(
-                    "Inspect CSV, TSV, JSON, JSONL, or SQLite data without executing it. "
+                    "Inspect CSV, TSV, JSON, JSONL, XLSX, or SQLite data without executing it. "
                     "Returns format/schema summaries and a paginated row preview. Format is "
-                    "normally inferred; for SQLite, omit table first to list tables."
+                    "normally inferred; for SQLite or XLSX, omit table first to list tables/sheets."
                 ),
                 input_schema={
                     "type": "object",
@@ -246,14 +246,14 @@ class WorkspaceTools:
                         },
                         "format": {
                             "type": "string",
-                            "enum": ["auto", "csv", "tsv", "json", "jsonl", "sqlite"],
+                            "enum": ["auto", "csv", "tsv", "json", "jsonl", "xlsx", "sqlite"],
                             "description": "Format override; defaults to auto detection.",
                             "default": "auto",
                         },
                         "table": {
                             "type": "string",
                             "minLength": 1,
-                            "description": "SQLite table/view to preview; omit to list available tables.",
+                            "description": "SQLite table/view or XLSX worksheet to preview; omit to list available names.",
                         },
                         "start_row": {
                             "type": "integer",
@@ -275,9 +275,9 @@ class WorkspaceTools:
             ToolDefinition(
                 name="query_data",
                 description=(
-                    "Run a bounded read-only SQL query over CSV, TSV, JSON, JSONL, or SQLite data. "
-                    "Delimited/JSON inputs are exposed as table 'data'; SQLite keeps its tables. "
-                    "Useful for filtering, grouping, joins within SQLite files, and exact aggregates."
+                    "Run a bounded read-only SQL query over CSV, TSV, JSON, JSONL, XLSX, or SQLite data. "
+                    "Delimited/JSON inputs are table 'data'; XLSX sheets and SQLite tables keep their names. "
+                    "Useful for filtering, grouping, cross-sheet joins, and exact aggregates."
                 ),
                 input_schema={
                     "type": "object",
@@ -286,7 +286,7 @@ class WorkspaceTools:
                         "query": {"type": "string", "minLength": 1, "description": "One read-only SQLite SELECT or WITH query."},
                         "format": {
                             "type": "string",
-                            "enum": ["auto", "csv", "tsv", "json", "jsonl", "sqlite"],
+                            "enum": ["auto", "csv", "tsv", "json", "jsonl", "xlsx", "sqlite"],
                             "default": "auto",
                             "description": "Format override; defaults to auto detection.",
                         },

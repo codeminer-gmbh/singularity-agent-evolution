@@ -17,6 +17,8 @@ from collections import Counter
 from pathlib import PurePosixPath
 from typing import Any, Sequence
 
+from evolving_agent.xlsx import XlsxError, read_xlsx
+
 
 class DataError(Exception):
     """Structured data could not be safely recognized or inspected."""
@@ -51,15 +53,19 @@ def inspect_data(
             return _inspect_json(data, chosen, start_row, max_rows)
         if chosen == "sqlite":
             return _inspect_sqlite(data, table, start_row, max_rows)
+        if chosen == "xlsx":
+            return _inspect_xlsx(data, table, start_row, max_rows)
     except DataError:
         raise
+    except XlsxError as bad:
+        raise DataError(f"The XLSX workbook is malformed or unsupported: {bad}") from bad
     except (csv.Error, UnicodeError, json.JSONDecodeError, sqlite3.Error, ValueError) as bad:
         raise DataError(f"The {chosen} data is malformed or unsupported: {bad}") from bad
     raise DataError(f"Unsupported data format {chosen!r}.")
 
 
 def _choose_format(filename: str, requested: str, data: bytes) -> str:
-    allowed = {"auto", "csv", "tsv", "json", "jsonl", "sqlite"}
+    allowed = {"auto", "csv", "tsv", "json", "jsonl", "sqlite", "xlsx"}
     normalized = requested.strip().lower()
     if normalized not in allowed:
         raise DataError(f"format must be one of: {', '.join(sorted(allowed))}.")
@@ -69,7 +75,7 @@ def _choose_format(filename: str, requested: str, data: bytes) -> str:
     by_suffix = {
         ".csv": "csv", ".tsv": "tsv", ".tab": "tsv", ".json": "json",
         ".jsonl": "jsonl", ".ndjson": "jsonl", ".sqlite": "sqlite",
-        ".sqlite3": "sqlite", ".db": "sqlite",
+        ".sqlite3": "sqlite", ".db": "sqlite", ".xlsx": "xlsx",
     }
     if suffix in by_suffix:
         return by_suffix[suffix]
@@ -134,6 +140,47 @@ def _inspect_delimited(data: bytes, kind: str, start: int, maximum: int) -> str:
     ]
     lines.extend(f"- {name}: {summary.render()}" for name, summary in zip(names, stats))
     lines.extend(_render_rows(names, preview, start, total))
+    return "\n".join(lines)
+
+
+def _inspect_xlsx(data: bytes, sheet_name: str | None, start: int, maximum: int) -> str:
+    workbook = read_xlsx(data)
+    if sheet_name is None:
+        lines = [f"Format: XLSX; worksheets: {len(workbook)}", "Worksheets (use table=<name> to preview):"]
+        for sheet in workbook:
+            width = max((len(row) for row in sheet.rows), default=0)
+            records = max(0, len(sheet.rows) - 1)
+            lines.append(f"- {sheet.name}: {records} data rows, {width} columns")
+        return "\n".join(lines)
+    sheet = next((candidate for candidate in workbook if candidate.name == sheet_name), None)
+    if sheet is None:
+        available = ", ".join(repr(item.name) for item in workbook)
+        raise DataError(f"XLSX worksheet {sheet_name!r} does not exist. Available: {available}.")
+    if not sheet.rows:
+        return f"Format: XLSX; worksheet: {sheet.name}\nRows: 0; columns: 0\n(empty worksheet)"
+    width = max(len(row) for row in sheet.rows)
+    if width > _MAX_COLUMNS:
+        raise DataError(f"Worksheet has more than {_MAX_COLUMNS} columns.")
+    header = list(sheet.rows[0]) + [None] * (width - len(sheet.rows[0]))
+    names = _unique_headers(["" if value is None else str(value) for value in header])
+    records = sheet.rows[1:]
+    stats = [_ColumnStats() for _ in names]
+    preview: list[list[Any]] = []
+    for number, row in enumerate(records, 1):
+        normalized = (list(row) + [None] * width)[:width]
+        if number <= _MAX_SCAN_ROWS:
+            for value, summary in zip(normalized, stats):
+                summary.add(value)
+        if start <= number < start + maximum:
+            preview.append(normalized)
+    lines = [
+        f"Format: XLSX; worksheet: {sheet.name}",
+        f"Rows: {len(records)}; columns: {len(names)}"
+        + (f"; statistics scan limited to {_MAX_SCAN_ROWS} rows" if len(records) > _MAX_SCAN_ROWS else ""),
+        "Columns:",
+    ]
+    lines.extend(f"- {name}: {summary.render()}" for name, summary in zip(names, stats))
+    lines.extend(_render_rows(names, preview, start, len(records)))
     return "\n".join(lines)
 
 

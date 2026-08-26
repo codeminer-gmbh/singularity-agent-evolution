@@ -20,9 +20,10 @@ extract common downloaded documents (PDF, DOCX, XLSX, PPTX, EPUB, and ODF),
 while bounded binary downloads can be persisted directly to the workspace for
 image inspection, archive analysis, or command-line processing without a
 base64 round trip through model context. A structured-data inspector profiles
-CSV/TSV, JSON/JSONL, and SQLite datasets, reports inferred schemas and column
-statistics, and returns paged row previews without requiring optional analysis
-packages. Large textual resources can be read in explicit character windows.
+CSV/TSV, JSON/JSONL, SQLite, and multi-worksheet XLSX datasets, reports inferred
+schemas and column statistics, and returns paged row previews without requiring
+optional analysis packages. XLSX worksheets can also be queried through temporary
+SQLite tables, with cached formulas and formatted dates preserved as values. Large textual resources can be read in explicit character windows.
 Command calls may
 select a contained workspace subdirectory, supply standard input, and overlay
 environment variables, so build tools and interactive-style programs can be

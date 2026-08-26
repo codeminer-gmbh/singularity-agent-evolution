@@ -10,6 +10,7 @@ import sqlite3
 from typing import Any
 
 from evolving_agent.data import DataError, _choose_format, _display, _quote, _text, _unique_headers
+from evolving_agent.xlsx import XlsxError, read_xlsx
 
 _MAX_COLUMNS = 200
 _MAX_ROWS_LOADED = 100_000
@@ -46,6 +47,8 @@ def query_data(data: bytes, filename: str, query: str, *, format_name: str = "au
         elif chosen in {"json", "jsonl"}:
             names, rows = _json_rows(data, chosen)
             _create_table(connection, names, rows)
+        elif chosen == "xlsx":
+            _load_workbook(connection, data)
         else:
             raise DataError(f"Unsupported query format {chosen!r}.")
 
@@ -83,6 +86,8 @@ def query_data(data: bytes, filename: str, query: str, *, format_name: str = "au
         return "\n".join(lines)
     except DataError:
         raise
+    except XlsxError as bad:
+        raise DataError(f"The XLSX workbook is malformed or unsupported: {bad}") from bad
     except (csv.Error, UnicodeError, json.JSONDecodeError, sqlite3.Error, ValueError) as bad:
         raise DataError(f"The {chosen} data is malformed or unsupported: {bad}") from bad
     finally:
@@ -172,14 +177,42 @@ def _value(value: Any) -> Any:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
-def _create_table(connection: sqlite3.Connection, names: list[str], rows: list[list[Any]]) -> None:
+def _load_workbook(connection: sqlite3.Connection, data: bytes) -> None:
+    """Expose each worksheet as a SQLite table named after its visible tab."""
+    seen: set[str] = set()
+    total_cells = 0
+    for sheet in read_xlsx(data):
+        key = sheet.name.casefold()
+        if key in seen:
+            raise DataError(f"Worksheet titles collide case-insensitively: {sheet.name!r}.")
+        seen.add(key)
+        if sheet.rows:
+            width = max(len(row) for row in sheet.rows)
+            header = list(sheet.rows[0]) + [None] * (width - len(sheet.rows[0]))
+            names = _unique_headers(["" if item is None else str(item) for item in header])
+            rows = [(list(row) + [None] * width)[:width] for row in sheet.rows[1:]]
+        else:
+            names, rows = ["column_1"], []
+        total_cells += len(names) * len(rows)
+        if len(rows) > _MAX_ROWS_LOADED or total_cells > _MAX_CELLS_LOADED:
+            raise DataError("XLSX query input exceeds the row or cell loading limit.")
+        _create_table(connection, names, rows, table=sheet.name)
+
+
+def _create_table(
+    connection: sqlite3.Connection,
+    names: list[str],
+    rows: list[list[Any]],
+    *,
+    table: str = "data",
+) -> None:
     if len(rows) * len(names) > _MAX_CELLS_LOADED:
         raise DataError(f"Query input exceeds {_MAX_CELLS_LOADED} cells.")
     columns = ", ".join(_quote(name) for name in names)
-    connection.execute(f"CREATE TABLE data ({columns})")
+    connection.execute(f"CREATE TABLE {_quote(table)} ({columns})")
     if rows:
         placeholders = ",".join("?" for _ in names)
-        connection.executemany(f"INSERT INTO data VALUES ({placeholders})", rows)
+        connection.executemany(f"INSERT INTO {_quote(table)} VALUES ({placeholders})", rows)
 
 
 _DENIED_ACTIONS = frozenset(
