@@ -55,6 +55,54 @@ def extract_document(data: bytes, filename: str) -> str:
         raise DocumentError(f"{filename!r} contains malformed document markup: {malformed}") from malformed
 
 
+def extract_document_images(data: bytes, filename: str) -> list[tuple[str, bytes]]:
+    """Return provider-compatible raster images embedded in a document package.
+
+    This deliberately shares the same bounded ZIP reader as text extraction, so an
+    image-inspection request cannot bypass member-count, expansion, encryption, or
+    per-member limits.  Ordering is natural (``image2`` before ``image10``) and
+    deterministic, which makes the public 1-based selector stable between calls.
+    Image signatures and dimensions are validated later by :func:`inspect_raster`;
+    extensions here are only a cheap candidate filter.
+    """
+    suffix = PurePosixPath(filename.lower()).suffix
+    if suffix not in {".docx", ".pptx", ".xlsx", ".odt", ".ods", ".odp", ".epub"}:
+        raise DocumentError(
+            "Embedded-image inspection supports DOCX, PPTX, XLSX, "
+            "ODT/ODS/ODP, and EPUB packages."
+        )
+    members = _read_zip(data)
+    supported_extensions = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+    # OOXML and OpenDocument reserve predictable media directories. Limiting
+    # those formats to their content assets avoids surfacing package preview
+    # thumbnails as if they were document figures. EPUB has no required image
+    # directory, so it necessarily uses the extension filter package-wide.
+    media_prefix = {
+        ".docx": "word/media/",
+        ".pptx": "ppt/media/",
+        ".xlsx": "xl/media/",
+        ".odt": "pictures/",
+        ".ods": "pictures/",
+        ".odp": "pictures/",
+    }.get(suffix)
+    candidates = [
+        (name, payload)
+        for name, payload in members.items()
+        if PurePosixPath(name.lower()).suffix in supported_extensions
+        and (media_prefix is None or name.lower().startswith(media_prefix))
+    ]
+    candidates.sort(key=lambda item: _natural_name(item[0]))
+    return candidates
+
+
+def _natural_name(name: str) -> tuple[tuple[int, int | str], ...]:
+    """Return a total natural-sort key without comparing integers to strings."""
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part.lower())
+        for part in re.split(r"(\d+)", name)
+    )
+
+
 def page_text(text: str, *, start_character: int, max_characters: int) -> str:
     """Return a deterministic character page and enough metadata to request the next."""
     total = len(text)

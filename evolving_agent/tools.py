@@ -18,7 +18,12 @@ from typing import Any
 from evolving_agent.archives import ArchiveError, inspect_archive
 from evolving_agent.code_map import iter_python_paths, python_symbols
 from evolving_agent.commands import CommandRunner
-from evolving_agent.documents import DocumentError, extract_document, page_text
+from evolving_agent.documents import (
+    DocumentError,
+    extract_document,
+    extract_document_images,
+    page_text,
+)
 from evolving_agent.images import ImageError, inspect_raster
 from evolving_agent.patches import PatchError, prepare_unified_diff
 from evolving_agent.web import WebFetchError, download_url, fetch_url, web_search
@@ -173,6 +178,32 @@ class WorkspaceTools:
                     "type": "object",
                     "properties": {
                         "path": {"type": "string", "description": "Image path relative to the workspace."}
+                    },
+                    "required": ["path"],
+                },
+            ),
+            ToolDefinition(
+                name="inspect_document_image",
+                description=(
+                    "Visually inspect an image embedded in a DOCX, PPTX, XLSX, "
+                    "ODT/ODS/ODP, or EPUB file. Images are naturally ordered; "
+                    "image_number is 1-based and defaults to 1. The result reports "
+                    "the total, so call again with another number to inspect more."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Document path relative to the workspace.",
+                        },
+                        "image_number": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 2000,
+                            "default": 1,
+                            "description": "1-based embedded image to inspect; defaults to 1.",
+                        },
                     },
                     "required": ["path"],
                 },
@@ -590,6 +621,7 @@ class WorkspaceTools:
             "list_files": self._list_files,
             "code_map": self._code_map,
             "inspect_image": self._inspect_image,
+            "inspect_document_image": self._inspect_document_image,
             "search_files": self._search_files,
             "web_search": self._web_search,
             "fetch_url": self._fetch_url,
@@ -633,6 +665,36 @@ class WorkspaceTools:
             info.mime_type,
             f"Workspace image {path!r}: {info.width}x{info.height}{animation} "
             f"{info.mime_type} ({len(data)} bytes).",
+        )
+
+    def _inspect_document_image(self, arguments: Mapping[str, Any]) -> ImageResult:
+        """Return one signature-checked raster image from a bounded document package."""
+        path = _text_argument(arguments, "path")
+        number = _optional_positive_integer(
+            arguments, "image_number", maximum=2000
+        ) or 1
+        data = self._workspace.read_bytes(path, max_bytes=32_000_000)
+        images = extract_document_images(data, path)
+        if not images:
+            raise ToolFailureError(
+                f"Document {path!r} contains no supported PNG, JPEG, GIF, or WebP images."
+            )
+        if number > len(images):
+            raise ToolFailureError(
+                f"image_number {number} is beyond the {len(images)} supported images "
+                f"embedded in {path!r}."
+            )
+        member, payload = images[number - 1]
+        # Extensions in package manifests are not trustworthy. This verifies the
+        # actual format, dimensions, and decode safety just like inspect_image.
+        info = inspect_raster(payload)
+        animation = ", animated" if info.animated else ""
+        return ImageResult(
+            payload,
+            info.mime_type,
+            f"Embedded image {number} of {len(images)} in {path!r} "
+            f"(package member {member!r}): {info.width}x{info.height}{animation} "
+            f"{info.mime_type} ({len(payload)} bytes).",
         )
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
