@@ -25,6 +25,9 @@ class DataError(Exception):
 _MAX_COLUMNS = 200
 _MAX_SCAN_ROWS = 10_000
 _MAX_CELL_CHARACTERS = 500
+_MAX_QUERY_SOURCE_ROWS = 200_000
+_MAX_QUERY_VM_STEPS = 5_000_000
+_MAX_QUERY_OUTPUT_CHARACTERS = 100_000
 
 
 def inspect_data(
@@ -56,6 +59,177 @@ def inspect_data(
     except (csv.Error, UnicodeError, json.JSONDecodeError, sqlite3.Error, ValueError) as bad:
         raise DataError(f"The {chosen} data is malformed or unsupported: {bad}") from bad
     raise DataError(f"Unsupported data format {chosen!r}.")
+
+
+def query_data(
+    data: bytes,
+    filename: str,
+    query: str,
+    *,
+    format_name: str = "auto",
+    max_rows: int = 100,
+) -> str:
+    """Run one bounded, read-only SQLite query over a supported dataset.
+
+    SQLite files retain their own table names. Delimited and JSON inputs are
+    normalized into a table named ``data``. SQL provides grouping, window
+    functions, CTEs, and date/string operations without executing workspace code.
+    """
+    if not isinstance(query, str) or not query.strip():
+        raise DataError("query must be a non-blank SQL string.")
+    if len(query) > 20_000:
+        raise DataError("query must be no longer than 20000 characters.")
+    if max_rows < 1 or max_rows > 500:
+        raise DataError("max_rows must be from 1 to 500.")
+    # execute() rejects multiple statements. This gives a clearer error, while
+    # the authorizer is the security boundary because WITH can precede mutation.
+    first = query.lstrip().split(None, 1)[0].casefold() if query.strip() else ""
+    if first not in {"select", "with"}:
+        raise DataError("Only a SELECT or WITH query is allowed.")
+
+    chosen = _choose_format(filename, format_name, data)
+    connection = sqlite3.connect(":memory:")
+    try:
+        if chosen == "sqlite":
+            if not data.startswith(b"SQLite format 3\x00"):
+                raise DataError("The file does not have a valid SQLite header.")
+            connection.deserialize(data)
+        else:
+            names, rows = _tabular_rows(data, chosen)
+            _load_rows(connection, names, rows)
+
+        connection.execute("PRAGMA query_only = ON")
+        allowed = {
+            sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ,
+            sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE,
+        }
+
+        def authorize(action: int, _one: str | None, _two: str | None,
+                      _database: str | None, _trigger: str | None) -> int:
+            return sqlite3.SQLITE_OK if action in allowed else sqlite3.SQLITE_DENY
+
+        connection.set_authorizer(authorize)
+        remaining = _MAX_QUERY_VM_STEPS
+
+        def progress() -> int:
+            nonlocal remaining
+            remaining -= 1_000
+            return 1 if remaining <= 0 else 0
+
+        connection.set_progress_handler(progress, 1_000)
+        cursor = connection.execute(query)
+        if cursor.description is None:
+            raise DataError("The query did not produce a result set.")
+        names = [item[0] for item in cursor.description]
+        if len(names) > _MAX_COLUMNS:
+            raise DataError(f"Query results may have at most {_MAX_COLUMNS} columns.")
+        rows = cursor.fetchmany(max_rows + 1)
+        has_more = len(rows) > max_rows
+        rows = rows[:max_rows]
+        lines = [f"Query result: {len(names)} columns", " | ".join(names)]
+        if not rows:
+            lines.append("(no rows)")
+        clipped = False
+        used = sum(len(item) + 1 for item in lines)
+        for row in rows:
+            line = " | ".join(_display(value) for value in row)
+            if used + len(line) > _MAX_QUERY_OUTPUT_CHARACTERS:
+                clipped = True
+                break
+            lines.append(line)
+            used += len(line) + 1
+        if has_more or clipped:
+            reason = "output bound" if clipped else f"max_rows={max_rows}"
+            lines.append(f"[results truncated by {reason}; refine the query or use LIMIT/OFFSET]")
+        return "\n".join(lines)
+    except DataError:
+        raise
+    except (csv.Error, UnicodeError, json.JSONDecodeError, sqlite3.Error, ValueError) as bad:
+        if "interrupted" in str(bad).casefold():
+            raise DataError("The query exceeded the bounded SQLite execution budget.") from bad
+        raise DataError(f"The {chosen} data or SQL query is malformed or unsupported: {bad}") from bad
+    finally:
+        connection.close()
+
+
+def _tabular_rows(data: bytes, chosen: str) -> tuple[list[str], list[list[Any]]]:
+    """Normalize a non-SQLite supported input for the SQL query surface."""
+    if chosen in {"csv", "tsv"}:
+        text = _text(data)
+        if chosen == "tsv":
+            dialect: csv.Dialect | str = "excel-tab"
+        else:
+            try:
+                dialect = csv.Sniffer().sniff(text[:65_536], delimiters=",;|\t")
+            except csv.Error:
+                dialect = "excel"
+        reader = csv.reader(io.StringIO(text, newline=""), dialect)
+        try:
+            raw_names = next(reader)
+        except StopIteration as empty:
+            raise DataError("The delimited file is empty.") from empty
+        if not raw_names or len(raw_names) > _MAX_COLUMNS:
+            raise DataError(f"Delimited data must have 1 to {_MAX_COLUMNS} columns.")
+        names = _unique_headers(raw_names)
+        rows = []
+        for number, row in enumerate(reader, 1):
+            if number > _MAX_QUERY_SOURCE_ROWS:
+                raise DataError(f"SQL querying is limited to {_MAX_QUERY_SOURCE_ROWS} source rows.")
+            rows.append((row + [None] * len(names))[:len(names)])
+        return names, rows
+
+    text = _text(data)
+    if chosen == "jsonl":
+        values = []
+        for number, line in enumerate(text.splitlines(), 1):
+            if line.strip():
+                try:
+                    values.append(json.loads(line))
+                except json.JSONDecodeError as bad:
+                    raise DataError(f"JSONL is malformed on line {number}: {bad.msg}.") from bad
+    elif chosen == "json":
+        decoded = json.loads(text)
+        values = decoded if isinstance(decoded, list) else [decoded]
+    else:
+        raise DataError(f"Unsupported query data format {chosen!r}.")
+    if len(values) > _MAX_QUERY_SOURCE_ROWS:
+        raise DataError(f"SQL querying is limited to {_MAX_QUERY_SOURCE_ROWS} source rows.")
+    if not values:
+        return ["value"], []
+    if all(isinstance(value, dict) for value in values):
+        raw_names: list[str] = []
+        seen: set[str] = set()
+        for value in values:
+            for key in value:
+                name = str(key)
+                if name not in seen:
+                    seen.add(name)
+                    raw_names.append(name)
+                if len(raw_names) > _MAX_COLUMNS:
+                    raise DataError(f"JSON objects may have at most {_MAX_COLUMNS} distinct fields.")
+        names = _unique_headers(raw_names or ["value"])
+        if raw_names:
+            rows = [[_sql_value(value.get(raw)) for raw in raw_names] for value in values]
+        else:
+            rows = [[None] for _value in values]
+        return names, rows
+    return ["value"], [[_sql_value(value)] for value in values]
+
+
+def _sql_value(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bytes)):
+        return value
+    if isinstance(value, bool):
+        return int(value)
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _load_rows(connection: sqlite3.Connection, names: list[str], rows: list[list[Any]]) -> None:
+    declarations = ", ".join(_quote(name) for name in names)
+    connection.execute(f"CREATE TABLE data ({declarations})")
+    if rows:
+        placeholders = ",".join("?" for _ in names)
+        connection.executemany(f"INSERT INTO data VALUES ({placeholders})", rows)
 
 
 def _choose_format(filename: str, requested: str, data: bytes) -> str:

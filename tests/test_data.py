@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from evolving_agent.data import DataError, inspect_data
+from evolving_agent.data import DataError, inspect_data, query_data
 from evolving_agent.mcp_client import connect
 
 
@@ -58,6 +58,53 @@ class DataInspectionTests(unittest.TestCase):
             inspect_data(b"name\n\xff", "x.csv")
 
 
+class DataQueryTests(unittest.TestCase):
+    def test_csv_aggregation_cte_and_result_bound(self):
+        source = b"team,score\nred,10\nblue,7\nred,5\nblue,20\n"
+        result = query_data(
+            source,
+            "scores.csv",
+            "WITH totals AS (SELECT team, SUM(score) AS total FROM data GROUP BY team) "
+            "SELECT team, total FROM totals ORDER BY total DESC",
+            max_rows=1,
+        )
+
+        self.assertIn("team | total", result)
+        self.assertIn("blue | 27", result)
+        self.assertIn("results truncated", result)
+
+    def test_json_objects_and_nested_values_are_queryable(self):
+        source = json.dumps([
+            {"kind": "a", "meta": {"x": 2}},
+            {"kind": "a", "meta": {"x": 4}},
+            {"kind": "b", "meta": {"x": 9}},
+        ]).encode()
+        result = query_data(
+            source,
+            "items.json",
+            "SELECT kind, AVG(json_extract(meta, '$.x')) AS average "
+            "FROM data GROUP BY kind ORDER BY kind",
+        )
+
+        self.assertIn("a | 3.0", result)
+        self.assertIn("b | 9.0", result)
+
+    def test_sqlite_keeps_tables_and_denies_mutation_and_attach(self):
+        connection = sqlite3.connect(":memory:")
+        connection.execute("CREATE TABLE items (amount INTEGER)")
+        connection.executemany("INSERT INTO items VALUES (?)", [(2,), (3,)])
+        source = connection.serialize()
+        connection.close()
+
+        self.assertIn("5", query_data(source, "x.db", "SELECT SUM(amount) FROM items"))
+        with self.assertRaisesRegex(DataError, "Only a SELECT"):
+            query_data(source, "x.db", "DELETE FROM items")
+        with self.assertRaisesRegex(DataError, "not authorized|unsupported"):
+            query_data(source, "x.db", "WITH x AS (SELECT 1) DELETE FROM items")
+        with self.assertRaisesRegex(DataError, "Only a SELECT"):
+            query_data(source, "x.db", "ATTACH DATABASE '/tmp/nope' AS other")
+
+
 class PublishedDataToolTests(unittest.TestCase):
     def test_tool_is_published_and_previews_workspace_json(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -73,6 +120,23 @@ class PublishedDataToolTests(unittest.TestCase):
             self.assertFalse(outcome.is_error)
             self.assertIn("Records: 2", outcome.text)
             self.assertIn("start_row=2", outcome.text)
+
+    def test_query_tool_is_published_and_aggregates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "data.csv").write_text("category,value\na,2\na,3\nb,7\n")
+            client = connect(root)
+
+            published = {tool.name: tool for tool in client.list_tools()}
+            self.assertIn("query_data", published)
+            outcome = client.call(
+                "query_data",
+                {"path": "data.csv", "query": "SELECT category, SUM(value) FROM data GROUP BY category"},
+            )
+
+            self.assertFalse(outcome.is_error)
+            self.assertIn("a | 5", outcome.text)
+            self.assertIn("b | 7", outcome.text)
 
     def test_bad_data_and_oversized_max_rows_are_tool_errors(self):
         with tempfile.TemporaryDirectory() as temporary:
