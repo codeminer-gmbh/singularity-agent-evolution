@@ -55,6 +55,17 @@ def extract_document(data: bytes, filename: str) -> str:
         raise DocumentError(f"{filename!r} contains malformed document markup: {malformed}") from malformed
 
 
+def extract_pdf_page_layout(data: bytes, filename: str, page_number: int) -> str:
+    """Extract an approximate coordinate-aware view of one PDF page."""
+    if PurePosixPath(filename.lower()).suffix != ".pdf":
+        raise DocumentError("Layout extraction is available only for PDF documents.")
+    from .pdf import PdfError, extract_pdf_layout
+    try:
+        return extract_pdf_layout(data, page_number, filename)
+    except PdfError as malformed:
+        raise DocumentError(str(malformed)) from malformed
+
+
 def page_text(text: str, *, start_character: int, max_characters: int) -> str:
     """Return a deterministic character page and enough metadata to request the next."""
     total = len(text)

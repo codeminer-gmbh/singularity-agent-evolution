@@ -3,7 +3,12 @@ from __future__ import annotations
 import zlib
 import unittest
 
-from evolving_agent.documents import DocumentError, extract_document, page_text
+from evolving_agent.documents import (
+    DocumentError,
+    extract_document,
+    extract_pdf_page_layout,
+    page_text,
+)
 
 
 def _object(number: int, body: bytes) -> bytes:
@@ -21,6 +26,37 @@ def _pdf(*objects: bytes) -> bytes:
 
 
 class PdfExtractionTests(unittest.TestCase):
+    def test_coordinate_layout_reorders_runs_and_preserves_table_columns(self) -> None:
+        # Content order is intentionally bottom-to-top and alternates cells.
+        content = b"""BT /F1 10 Tf
+1 0 0 1 50 680 Tm (Alice) Tj
+1 0 0 1 200 700 Tm (Score) Tj
+1 0 0 1 50 700 Tm (Name) Tj
+1 0 0 1 200 680 Tm (95) Tj ET"""
+        pdf = _pdf(
+            _object(1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+            _object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            _object(3, b"<< /Type /Page /Contents 4 0 R >>"),
+            _object(4, _stream(content)),
+        )
+
+        layout = extract_pdf_page_layout(pdf, "scores.pdf", 1)
+        self.assertIn("PDF page 1/1", layout)
+        self.assertIn("Name\tScore\nAlice\t95", layout)
+
+    def test_coordinate_layout_applies_page_transform_and_validates_page(self) -> None:
+        content = b"q 1 0 0 -1 0 800 cm BT /F1 10 Tf 1 0 0 1 20 20 Tm (Top) Tj 1 0 0 1 20 100 Tm (Lower) Tj ET Q"
+        pdf = _pdf(
+            _object(1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+            _object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            _object(3, b"<< /Type /Page /Contents 4 0 R >>"),
+            _object(4, _stream(content)),
+        )
+        layout = extract_pdf_page_layout(pdf, "page.pdf", 1)
+        self.assertLess(layout.index("Top"), layout.index("Lower"))
+        with self.assertRaisesRegex(DocumentError, "beyond"):
+            extract_pdf_page_layout(pdf, "page.pdf", 2)
+
     def test_literal_escapes_arrays_and_page_tree_order(self) -> None:
         # Physical object order is page 4 then page 3; Kids order is authoritative.
         pdf = b"%PDF-1.4\n"

@@ -18,7 +18,12 @@ from typing import Any
 from evolving_agent.archives import ArchiveError, inspect_archive
 from evolving_agent.code_map import iter_source_paths, source_symbols
 from evolving_agent.commands import CommandRunner
-from evolving_agent.documents import DocumentError, extract_document, page_text
+from evolving_agent.documents import (
+    DocumentError,
+    extract_document,
+    extract_pdf_page_layout,
+    page_text,
+)
 from evolving_agent.data import DataError, inspect_data
 from evolving_agent.data_query import query_data
 from evolving_agent.images import ImageError, inspect_raster, render_raster_view
@@ -523,7 +528,9 @@ class WorkspaceTools:
                 description=(
                     "Extract readable text from a workspace document: PDF, DOCX, PPTX, XLSX, "
                     "ODT/ODS/ODP, EPUB, or HTML. Use start_character to page through "
-                    "long documents. Archive expansion is safely bounded."
+                    "long documents. For PDF tables, columns, or forms, set preserve_layout "
+                    "and page_number to obtain a coordinate-aware page view. Archive expansion "
+                    "is safely bounded."
                 ),
                 input_schema={
                     "type": "object",
@@ -544,6 +551,17 @@ class WorkspaceTools:
                             "maximum": 7000,
                             "description": "Characters to return; defaults to 7000.",
                             "default": 7000,
+                        },
+                        "preserve_layout": {
+                            "type": "boolean",
+                            "description": "For PDFs, return an approximate visual layout with positioned runs and tab-separated cells.",
+                            "default": False,
+                        },
+                        "page_number": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "1-based PDF page to inspect when preserve_layout is true; defaults to 1.",
+                            "default": 1,
                         },
                     },
                     "required": ["path"],
@@ -1248,6 +1266,15 @@ class WorkspaceTools:
         if maximum < 100:
             raise ToolFailureError("'max_characters' must be at least 100.")
         data = self._workspace.read_bytes(path, max_bytes=32_000_000)
+        preserve_layout = arguments.get("preserve_layout", False)
+        if not isinstance(preserve_layout, bool):
+            raise ToolFailureError("'preserve_layout' must be a boolean.")
+        if preserve_layout:
+            page_number = _optional_positive_integer(arguments, "page_number") or 1
+            layout = extract_pdf_page_layout(data, path, page_number)
+            return page_text(layout, start_character=start, max_characters=maximum)
+        if "page_number" in arguments:
+            raise ToolFailureError("'page_number' requires preserve_layout=true.")
         return page_text(
             extract_document(data, path),
             start_character=start,

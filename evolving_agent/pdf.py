@@ -109,6 +109,183 @@ def extract_pdf(data: bytes, filename: str = "document.pdf") -> str:
     return result
 
 
+def extract_pdf_layout(data: bytes, page_number: int = 1, filename: str = "document.pdf") -> str:
+    """Return coordinate-aware text for one page of a PDF.
+
+    Ordinary extraction follows content-stream order, which can scramble tables,
+    multi-column pages, and absolutely positioned forms.  This view interprets the
+    common text positioning operators, sorts text in visual top-to-bottom order, and
+    uses tabs between separately positioned runs.  It is intentionally approximate:
+    it is not a renderer, but it makes generated reports substantially easier to read.
+    """
+    if not data.lstrip().startswith(b"%PDF-"):
+        raise PdfError(f"{filename!r} is not a PDF file.")
+    if re.search(rb"/Encrypt\b", data):
+        raise PdfError("Encrypted PDFs are not supported.")
+    if page_number < 1:
+        raise PdfError("page_number must be at least 1.")
+
+    objects: dict[int, bytes] = {}
+    for match in _OBJECT.finditer(data):
+        if len(objects) >= _MAX_OBJECTS:
+            raise PdfError("PDF contains too many indirect objects.")
+        objects[int(match.group(1))] = match.group(3)
+    _expand_object_streams(objects)
+    if not objects:
+        raise PdfError("PDF contains no readable indirect objects.")
+    streams = {
+        number: decoded
+        for number, body in objects.items()
+        if (decoded := _stream(body)) is not None
+    }
+    cmaps = {
+        number: parsed for number, stream in streams.items()
+        if (parsed := _cmap(stream))
+    }
+    font_maps: dict[int, dict[bytes, str]] = {}
+    for number, body in objects.items():
+        found = re.search(rb"/ToUnicode\s+(\d+)\s+\d+\s+R\b", body)
+        if found and int(found.group(1)) in cmaps:
+            font_maps[number] = cmaps[int(found.group(1))]
+    fallback: dict[bytes, str] = {}
+    for mapping in cmaps.values():
+        fallback.update(mapping)
+
+    pages = _ordered_page_bodies(objects)
+    if page_number > len(pages):
+        raise PdfError(f"page_number {page_number} is beyond this PDF ({len(pages)} pages).")
+    page = pages[page_number - 1]
+    aliases = _font_aliases(objects.values(), font_maps)
+    aliases.update(_font_aliases((page,), font_maps))
+    content = re.search(rb"/Contents\s*(\[[^]]*\]|\d+\s+\d+\s+R)", page, re.DOTALL)
+    runs: list[tuple[float, float, float, str, int]] = []
+    if content:
+        for reference in _REFERENCE.finditer(content.group(1)):
+            stream = streams.get(int(reference.group(1)))
+            if stream is not None:
+                runs.extend(_positioned_text_runs(stream, aliases, fallback, len(runs)))
+    if not runs:
+        raise PdfError(f"No positioned text was found on PDF page {page_number}.")
+    return _format_positioned_runs(runs, page_number, len(pages))
+
+
+def _positioned_text_runs(
+    stream: bytes,
+    aliases: dict[str, dict[bytes, str]],
+    fallback: dict[bytes, str],
+    order_offset: int = 0,
+) -> list[tuple[float, float, float, str, int]]:
+    """Interpret the common PDF positioning subset into (x, y, size, text, order)."""
+    operands: list[object] = []
+    runs: list[tuple[float, float, float, str, int]] = []
+    font_map = fallback
+    font_size = 12.0
+    leading = 14.4
+    line_x = line_y = x = y = 0.0
+    positioned = False
+    # Current transformation matrix and a bounded graphics-state stack.
+    ctm = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    states: list[tuple[float, float, float, float, float, float]] = []
+
+    def numbers(count: int) -> list[float] | None:
+        tail = operands[-count:]
+        return [float(value) for value in tail] if len(tail) == count and all(isinstance(value, float) for value in tail) else None
+
+    def newline() -> None:
+        nonlocal x, y
+        x, y = line_x, line_y - leading
+
+    def show(text: str) -> None:
+        nonlocal x
+        cleaned = _clean(text)
+        if not cleaned:
+            return
+        a, b, c, d, e, f = ctm
+        px, py = a * x + c * y + e, b * x + d * y + f
+        size = max(1.0, font_size * max(abs(a), abs(b), abs(c), abs(d), 0.01))
+        # Streams without explicit positioning still retain deterministic order.
+        if not positioned:
+            px, py = 0.0, -(order_offset + len(runs)) * size * 1.2
+        runs.append((px, py, size, cleaned, order_offset + len(runs)))
+        x += max(1, len(cleaned)) * font_size * 0.5
+
+    for token in _tokens(stream):
+        if isinstance(token, (bytes, float, list)) or (isinstance(token, str) and token.startswith("/")):
+            operands.append(token)
+            continue
+        operator = token
+        if operator == "Tf" and len(operands) >= 2 and isinstance(operands[-2], str):
+            font_map = aliases.get(operands[-2][1:], fallback)
+            if isinstance(operands[-1], float):
+                font_size = abs(operands[-1]) or font_size
+        elif operator == "TL" and (values := numbers(1)):
+            leading = abs(values[0]) or leading
+        elif operator == "Tm" and (values := numbers(6)):
+            line_x, line_y = values[4], values[5]
+            x, y, positioned = line_x, line_y, True
+        elif operator in {"Td", "TD"} and (values := numbers(2)):
+            line_x += values[0]; line_y += values[1]
+            x, y, positioned = line_x, line_y, True
+            if operator == "TD" and values[1]:
+                leading = abs(values[1])
+        elif operator == "T*":
+            line_y -= leading; x, y = line_x, line_y
+        elif operator == "cm" and (values := numbers(6)):
+            a, b, c, d, e, f = ctm
+            ma, mb, mc, md, me, mf = values
+            ctm = (a*ma+c*mb, b*ma+d*mb, a*mc+c*md, b*mc+d*md, a*me+c*mf+e, b*me+d*mf+f)
+        elif operator == "q" and len(states) < 64:
+            states.append(ctm)
+        elif operator == "Q" and states:
+            ctm = states.pop()
+        elif operator in {"Tj", "'", '"'} and operands and isinstance(operands[-1], bytes):
+            if operator in {"'", '"'}:
+                line_y -= leading; x, y = line_x, line_y
+            show(_decode_string(operands[-1], font_map or fallback))
+        elif operator == "TJ" and operands and isinstance(operands[-1], list):
+            parts: list[str] = []
+            for item in operands[-1]:
+                if isinstance(item, bytes):
+                    parts.append(_decode_string(item, font_map or fallback))
+                elif isinstance(item, float) and item < -120:
+                    parts.append(" ")
+            show("".join(parts))
+        operands.clear()
+        if len(runs) > 200_000:
+            raise PdfError("PDF page contains too many positioned text runs.")
+    return runs
+
+
+def _format_positioned_runs(
+    runs: list[tuple[float, float, float, str, int]], page: int, total: int
+) -> str:
+    """Group nearby baselines and separate independently positioned cells by tabs."""
+    ordered = sorted(runs, key=lambda run: (-run[1], run[0], run[4]))
+    rows: list[list[tuple[float, float, float, str, int]]] = []
+    for run in ordered:
+        if not rows or abs(rows[-1][0][1] - run[1]) > max(2.0, min(rows[-1][0][2], run[2]) * 0.4):
+            rows.append([run])
+        else:
+            rows[-1].append(run)
+    rendered: list[str] = []
+    for row in rows:
+        row.sort(key=lambda run: (run[0], run[4]))
+        cells: list[str] = []
+        previous_end: float | None = None
+        for x, _y, size, text, _order in row:
+            estimated_end = x + max(1, len(text)) * size * 0.5
+            if cells and previous_end is not None and x <= previous_end + size * 0.8:
+                cells[-1] += (" " if x > previous_end + size * 0.15 else "") + text
+            else:
+                cells.append(text)
+            previous_end = max(previous_end or estimated_end, estimated_end)
+        rendered.append("\t".join(cells))
+    body = "\n".join(rendered)
+    if len(body) > _MAX_TEXT_CHARACTERS:
+        raise PdfError("Extracted PDF layout exceeds the safety limit.")
+    return f"PDF page {page}/{total} — approximate visual text layout (tabs separate positioned runs)\n{body}"
+
+
 def _expand_object_streams(objects: dict[int, bytes]) -> None:
     """Expand PDF 1.5 object streams used by many modern PDF generators."""
     # Nested object streams are invalid. Iterating a snapshot also keeps hostile
