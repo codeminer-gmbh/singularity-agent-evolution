@@ -23,7 +23,11 @@ base64 round trip through model context. Large textual resources can be read in
 explicit character windows. Command calls may
 select a contained workspace subdirectory, supply standard input, and overlay
 environment variables, so build tools and interactive-style programs can be
-exercised directly without relying on shell syntax.
+exercised directly without relying on shell syntax. Codebase navigation is not
+limited to the bounded tree preview: `find_files` performs full-tree glob
+searches, and `outline_python` returns a bounded, line-numbered AST map of
+imports, constants, classes, signatures, decorators, and nested definitions
+without executing inspected code.
 
 Requests use `/v1/responses` with `store: false`. The session therefore carries
 its own model output and trims history when necessary. The implementation is
@@ -114,6 +118,8 @@ are pinned in `requirements.txt`; runtime budgets live in
 | `evolving_agent/mcp_server.py` | MCP workspace tools                      |
 | `evolving_agent/model.py`      | Responses API client                     |
 | `evolving_agent/workspace.py`  | Contained filesystem operations          |
+| `evolving_agent/tools.py`      | Model-facing workspace tool registry     |
+| `evolving_agent/code_outline.py` | Safe Python structural inspection       |
 | `evolving_agent/documents.py`  | Dependency-free document text extraction |
 | `evolving_agent/web.py`        | Search and paged web/document retrieval   |
 | `evolving_agent/successor.py`  | Next-iteration validation                |

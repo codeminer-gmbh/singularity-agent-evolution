@@ -13,9 +13,11 @@ unhandled exception ends the run.
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any
 
 from evolving_agent.archives import ArchiveError, inspect_archive
+from evolving_agent.code_outline import OutlineError, outline_python
 from evolving_agent.commands import CommandRunner
 from evolving_agent.documents import DocumentError, extract_document, page_text
 from evolving_agent.images import ImageError, inspect_raster
@@ -29,6 +31,8 @@ _MAX_COMMAND_STDIN_CHARACTERS = 250_000
 _MAX_COMMAND_ENVIRONMENT_VARIABLES = 100
 _MAX_COMMAND_ENVIRONMENT_CHARACTERS = 64_000
 _MAX_IMAGE_BYTES = 10_000_000
+_MAX_OUTLINE_SOURCE_BYTES = 2_000_000
+_MAX_FIND_RESULTS = 500
 
 
 @dataclass(frozen=True)
@@ -79,6 +83,34 @@ class WorkspaceTools:
                 input_schema={"type": "object", "properties": {}, "required": []},
             ),
             ToolDefinition(
+                name="find_files",
+                description=(
+                    "Find workspace files by glob without reading their contents. "
+                    "This is faster and more complete than a bounded full listing in "
+                    "large trees. Patterns without a slash match file names at any depth."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "pattern": {
+                            "type": "string",
+                            "description": "Glob such as '*.py', 'src/**/*.ts', or 'test_*.py'.",
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "File or directory to search; defaults to the workspace.",
+                            "default": ".",
+                        },
+                        "max_results": {
+                            "type": "integer", "minimum": 1, "maximum": 500,
+                            "description": "Maximum paths to return; defaults to 200.",
+                            "default": 200,
+                        },
+                    },
+                    "required": ["pattern"],
+                },
+            ),
+            ToolDefinition(
                 name="inspect_image",
                 description=(
                     "Show a PNG, JPEG, GIF, or WebP workspace image to the model. "
@@ -118,6 +150,24 @@ class WorkspaceTools:
                         },
                     },
                     "required": ["query"],
+                },
+            ),
+            ToolDefinition(
+                name="outline_python",
+                description=(
+                    "Parse a Python file and return a compact, line-numbered structural "
+                    "outline: imports, constants, classes, signatures, nested definitions, "
+                    "and first docstring lines. Use it before selecting read_file windows."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Python source path relative to the workspace.",
+                        }
+                    },
+                    "required": ["path"],
                 },
             ),
             ToolDefinition(
@@ -504,8 +554,10 @@ class WorkspaceTools:
         """
         handlers = {
             "list_files": self._list_files,
+            "find_files": self._find_files,
             "inspect_image": self._inspect_image,
             "search_files": self._search_files,
+            "outline_python": self._outline_python,
             "web_search": self._web_search,
             "fetch_url": self._fetch_url,
             "download_url": self._download_url,
@@ -534,6 +586,7 @@ class WorkspaceTools:
             ArchiveError,
             PatchError,
             ImageError,
+            OutlineError,
         ) as refused:
             raise ToolFailureError(str(refused)) from refused
 
@@ -565,6 +618,57 @@ class WorkspaceTools:
             f"{listing[:_MAX_LISTING_CHARACTERS]}\n"
             f"... [truncated at {_MAX_LISTING_CHARACTERS} characters]"
         )
+
+    def _find_files(self, arguments: Mapping[str, Any]) -> str:
+        """Return sorted glob matches without the listing preview's global cap."""
+        pattern = _text_argument(arguments, "pattern")
+        if len(pattern) > 500:
+            raise ToolFailureError("'pattern' may contain at most 500 characters.")
+        path_name = arguments.get("path", ".")
+        if not isinstance(path_name, str) or not path_name.strip():
+            raise ToolFailureError("'path' must be a non-blank string when supplied.")
+        maximum = _optional_positive_integer(
+            arguments, "max_results", maximum=_MAX_FIND_RESULTS
+        ) or 200
+        scope = self._workspace.resolve(path_name)
+        if not scope.is_file() and not scope.is_dir():
+            raise ToolFailureError(f"Search path is not a file or directory: {path_name!r}.")
+        root = self._workspace.root.resolve()
+        scope_relative = scope.relative_to(root).as_posix()
+        prefix = "" if scope_relative == "." else scope_relative.rstrip("/") + "/"
+
+        matches: list[str] = []
+        total = 0
+        for entry in self._workspace.iter_entries():
+            name = entry.relative_path
+            in_scope = name == scope_relative if scope.is_file() else (
+                not prefix or name.startswith(prefix)
+            )
+            if not in_scope or not PurePosixPath(name).match(pattern):
+                continue
+            total += 1
+            if len(matches) < maximum:
+                matches.append(f"{name} ({entry.byte_size} bytes)")
+        if not matches:
+            return f"No files matched {pattern!r} under {path_name!r}."
+        result = matches
+        if total > maximum:
+            result.append(f"... [{total - maximum} more matches omitted; {total} total]")
+        else:
+            result.append(f"[{total} file{'s' if total != 1 else ''} matched]")
+        return "\n".join(result)
+
+    def _outline_python(self, arguments: Mapping[str, Any]) -> str:
+        """Return the parser-derived structure of one bounded Python source file."""
+        path = _text_argument(arguments, "path")
+        data = self._workspace.read_bytes(path, max_bytes=_MAX_OUTLINE_SOURCE_BYTES)
+        try:
+            source = data.decode("utf-8")
+        except UnicodeDecodeError as invalid:
+            raise ToolFailureError(
+                f"{path!r} is not UTF-8 Python source: {invalid}."
+            ) from invalid
+        return outline_python(source, path)
 
     def _search_files(self, arguments: Mapping[str, Any]) -> str:
         """Return bounded literal matches with source locations."""
