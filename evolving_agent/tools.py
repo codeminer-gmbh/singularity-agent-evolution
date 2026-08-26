@@ -20,6 +20,7 @@ from evolving_agent.commands import CommandRunner
 from evolving_agent.documents import DocumentError, extract_document, page_text
 from evolving_agent.images import ImageError, inspect_raster
 from evolving_agent.patches import PatchError, prepare_unified_diff
+from evolving_agent.pdf_images import PdfImageError, inspect_pdf_image
 from evolving_agent.web import WebFetchError, download_url, fetch_url, web_search
 from evolving_agent.workspace import ExactTextEdit, Workspace, WorkspaceError
 
@@ -89,6 +90,31 @@ class WorkspaceTools:
                     "type": "object",
                     "properties": {
                         "path": {"type": "string", "description": "Image path relative to the workspace."}
+                    },
+                    "required": ["path"],
+                },
+            ),
+            ToolDefinition(
+                name="inspect_pdf_image",
+                description=(
+                    "Show one embedded JPEG image from a PDF to the model (1-based index, "
+                    "default 1). This is especially useful for scanned/image-only PDFs when "
+                    "read_document returns little text. Images are listed in PDF object "
+                    "order; this extracts image objects rather than rendering whole pages."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "PDF path relative to the workspace.",
+                        },
+                        "index": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "default": 1,
+                            "description": "1-based embedded image index.",
+                        },
                     },
                     "required": ["path"],
                 },
@@ -505,6 +531,7 @@ class WorkspaceTools:
         handlers = {
             "list_files": self._list_files,
             "inspect_image": self._inspect_image,
+            "inspect_pdf_image": self._inspect_pdf_image,
             "search_files": self._search_files,
             "web_search": self._web_search,
             "fetch_url": self._fetch_url,
@@ -534,6 +561,7 @@ class WorkspaceTools:
             ArchiveError,
             PatchError,
             ImageError,
+            PdfImageError,
         ) as refused:
             raise ToolFailureError(str(refused)) from refused
 
@@ -548,6 +576,20 @@ class WorkspaceTools:
             info.mime_type,
             f"Workspace image {path!r}: {info.width}x{info.height}{animation} "
             f"{info.mime_type} ({len(data)} bytes).",
+        )
+
+    def _inspect_pdf_image(self, arguments: Mapping[str, Any]) -> ImageResult:
+        """Return one safe embedded PDF scan as multimodal content."""
+        path = _text_argument(arguments, "path")
+        index = _optional_positive_integer(arguments, "index") or 1
+        data = self._workspace.read_bytes(path, max_bytes=64_000_000)
+        image = inspect_pdf_image(data, index, filename=path)
+        return ImageResult(
+            image.data,
+            image.info.mime_type,
+            f"Embedded PDF image {image.index} of {image.total} from {path!r} "
+            f"(object {image.object_number}): {image.info.width}x{image.info.height} "
+            f"{image.info.mime_type}. This is an embedded image, not a rendered page.",
         )
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
