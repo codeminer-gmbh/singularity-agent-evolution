@@ -15,7 +15,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from evolving_agent.archives import ArchiveError, inspect_archive
+from evolving_agent.archives import ArchiveError, extract_archive, inspect_archive
 from evolving_agent.code_map import iter_source_paths, source_symbols
 from evolving_agent.commands import CommandRunner
 from evolving_agent.documents import (
@@ -676,6 +676,28 @@ class WorkspaceTools:
                 },
             ),
             ToolDefinition(
+                name="extract_archive",
+                description=(
+                    "Safely extract every regular file from a ZIP or TAR archive into a new "
+                    "workspace directory. Rejects traversal paths, links, special files, "
+                    "duplicates, encrypted ZIP entries, and expansion beyond bounded limits."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "ZIP or TAR archive path relative to the workspace root.",
+                        },
+                        "destination": {
+                            "type": "string",
+                            "description": "New directory to create and populate; it must not already exist.",
+                        },
+                    },
+                    "required": ["path", "destination"],
+                },
+            ),
+            ToolDefinition(
                 name="write_file",
                 description=(
                     "Write one file of the workspace, replacing it if it "
@@ -874,6 +896,7 @@ class WorkspaceTools:
             "inspect_notebook": self._inspect_notebook,
             "inspect_notebook_image": self._inspect_notebook_image,
             "inspect_archive": self._inspect_archive,
+            "extract_archive": self._extract_archive,
             "write_file": self._write_file,
             "edit_file": self._edit_file,
             "apply_edits": self._apply_edits,
@@ -1391,6 +1414,34 @@ class WorkspaceTools:
             start_character=start,
             max_characters=maximum,
         )
+
+    def _extract_archive(self, arguments: Mapping[str, Any]) -> str:
+        """Validate an archive fully, then materialize its regular files."""
+        path = _text_argument(arguments, "path")
+        destination = _text_argument(arguments, "destination").rstrip("/")
+        if destination in ("", "."):
+            raise ToolFailureError("'destination' must name a new subdirectory.")
+        destination_path = self._workspace.resolve(destination)
+        if destination_path.exists():
+            raise ToolFailureError(f"Destination {destination!r} already exists.")
+        data = self._workspace.read_bytes(path, max_bytes=64_000_000)
+        files = extract_archive(data, path)
+        if not files:
+            raise ToolFailureError("The archive contains no regular files to extract.")
+        total = 0
+        try:
+            for member, payload in files:
+                target = f"{destination}/{member}"
+                self._workspace.write_bytes(target, payload)
+                total += len(payload)
+        except Exception:
+            # The destination was required not to exist, so it contains only
+            # files from this attempt and is safe to roll back as one tree.
+            if destination_path.exists():
+                self._workspace.delete(destination)
+            raise
+        noun = "file" if len(files) == 1 else "files"
+        return f"Extracted {len(files)} {noun} ({total} bytes) to {destination}."
 
     def _write_file(self, arguments: Mapping[str, Any]) -> str:
         """Write one whole file and report what was written."""

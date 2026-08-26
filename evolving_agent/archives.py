@@ -12,15 +12,19 @@ import gzip
 import io
 import json
 import lzma
+import stat
 import tarfile
 import zipfile
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 
 _MAX_MEMBERS = 10_000
 _MAX_TOTAL_DECLARED = 512_000_000
 _MAX_MEMBER_BYTES = 8_000_000
 _MAX_NAME_CHARACTERS = 2_000
 _MAX_TAR_STREAM_BYTES = 64_000_000
+_MAX_EXTRACTED_BYTES = 64_000_000
+_MAX_EXTRACTED_MEMBER_BYTES = 32_000_000
 
 
 class ArchiveError(Exception):
@@ -33,6 +37,121 @@ class _Entry:
     size: int
     kind: str
     compressed_size: int | None = None
+
+
+def extract_archive(data: bytes, filename: str) -> tuple[tuple[str, bytes], ...]:
+    """Return a safely validated, bounded archive tree of regular files."""
+    try:
+        if zipfile.is_zipfile(io.BytesIO(data)):
+            return _extract_zip(data)
+        tar_data = _bounded_tar_data(data)
+        if _is_tar(tar_data):
+            return _extract_tar(tar_data)
+        raise ArchiveError(
+            f"{filename!r} is not a supported ZIP or TAR archive "
+            "(compressed TAR variants such as .tar.gz are supported)."
+        )
+    except ArchiveError:
+        raise
+    except (OSError, EOFError, ValueError, tarfile.TarError, zipfile.BadZipFile) as malformed:
+        raise ArchiveError(f"{filename!r} is a malformed archive: {malformed}") from malformed
+
+
+def _safe_member_name(name: str) -> str:
+    """Canonicalize one portable archive path or refuse it."""
+    if not name or "\x00" in name or "\\" in name or name.startswith("/"):
+        raise ArchiveError(f"Unsafe archive member path {name!r}.")
+    first = name.split("/", 1)[0]
+    if len(first) >= 2 and first[1] == ":":
+        raise ArchiveError(f"Unsafe archive member path {name!r}.")
+    parts = PurePosixPath(name.rstrip("/")).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise ArchiveError(f"Unsafe archive member path {name!r}.")
+    return PurePosixPath(*parts).as_posix()
+
+
+def _validate_extraction_plan(entries: list[tuple[str, bool, int]]) -> None:
+    if len(entries) > _MAX_MEMBERS:
+        raise ArchiveError(f"Archive has more than {_MAX_MEMBERS:,} members.")
+    kinds: dict[str, bool] = {}
+    total = 0
+    for name, is_dir, size in entries:
+        if name in kinds:
+            raise ArchiveError(f"Archive contains duplicate path {name!r}.")
+        kinds[name] = is_dir
+        if not is_dir:
+            if size > _MAX_EXTRACTED_MEMBER_BYTES:
+                raise ArchiveError(f"Archive member {name!r} exceeds the 32 MB extraction limit.")
+            total += size
+            if total > _MAX_EXTRACTED_BYTES:
+                raise ArchiveError("Archive expands beyond the 64 MB extraction limit.")
+    for name in kinds:
+        parent = PurePosixPath(name).parent
+        while parent != PurePosixPath("."):
+            parent_name = parent.as_posix()
+            if parent_name in kinds and not kinds[parent_name]:
+                raise ArchiveError(
+                    f"Archive path {name!r} is nested below file {parent_name!r}."
+                )
+            parent = parent.parent
+
+
+def _extract_zip(data: bytes) -> tuple[tuple[str, bytes], ...]:
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        infos = archive.infolist()
+        plan: list[tuple[str, bool, int]] = []
+        safe_infos: list[tuple[str, zipfile.ZipInfo]] = []
+        for info in infos:
+            name = _safe_member_name(info.filename)
+            mode_type = stat.S_IFMT(info.external_attr >> 16)
+            is_dir = info.is_dir()
+            if info.flag_bits & 1:
+                raise ArchiveError(f"Encrypted archive member {name!r} cannot be extracted.")
+            if mode_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+                raise ArchiveError(f"Archive member {name!r} is a link or special file.")
+            if mode_type == stat.S_IFDIR:
+                is_dir = True
+            plan.append((name, is_dir, info.file_size))
+            if not is_dir:
+                safe_infos.append((name, info))
+        _validate_extraction_plan(plan)
+        output: list[tuple[str, bytes]] = []
+        consumed = 0
+        for name, info in safe_infos:
+            with archive.open(info) as source:
+                payload = source.read(_MAX_EXTRACTED_MEMBER_BYTES + 1)
+            if len(payload) > _MAX_EXTRACTED_MEMBER_BYTES or len(payload) != info.file_size:
+                raise ArchiveError(f"Archive member {name!r} has an invalid expanded size.")
+            consumed += len(payload)
+            if consumed > _MAX_EXTRACTED_BYTES:
+                raise ArchiveError("Archive expands beyond the 64 MB extraction limit.")
+            output.append((name, payload))
+        return tuple(output)
+
+
+def _extract_tar(data: bytes) -> tuple[tuple[str, bytes], ...]:
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+        members = archive.getmembers()
+        plan: list[tuple[str, bool, int]] = []
+        regular: list[tuple[str, tarfile.TarInfo]] = []
+        for info in members:
+            name = _safe_member_name(info.name)
+            if not (info.isfile() or info.isdir()):
+                raise ArchiveError(f"Archive member {name!r} is a link or special file.")
+            plan.append((name, info.isdir(), info.size))
+            if info.isfile():
+                regular.append((name, info))
+        _validate_extraction_plan(plan)
+        output: list[tuple[str, bytes]] = []
+        for name, info in regular:
+            source = archive.extractfile(info)
+            if source is None:
+                raise ArchiveError(f"Archive member {name!r} could not be read.")
+            payload = source.read(_MAX_EXTRACTED_MEMBER_BYTES + 1)
+            if len(payload) > _MAX_EXTRACTED_MEMBER_BYTES or len(payload) != info.size:
+                raise ArchiveError(f"Archive member {name!r} has an invalid expanded size.")
+            output.append((name, payload))
+        return tuple(output)
 
 
 def inspect_archive(
