@@ -18,7 +18,7 @@ import re
 import shutil
 import stat
 import tempfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from fnmatch import fnmatchcase
@@ -709,6 +709,72 @@ class Workspace:
                 f"{relative_path!r} could not be written: {unwritable}"
             ) from unwritable
 
+    def install_tree(
+        self,
+        destination: str,
+        files: Iterable[tuple[str, bytes, int]],
+        directories: Iterable[str] = (),
+    ) -> tuple[int, int]:
+        """Atomically install a validated file tree at a new destination.
+
+        All content is first written into a private staging directory on the
+        workspace filesystem. The destination must not already exist and only
+        becomes visible after every file has been written successfully.
+        """
+        path = self.resolve(destination)
+        root = self._root.resolve()
+        if path == root:
+            raise WorkspaceError("A tree cannot replace the workspace itself.")
+        if os.path.lexists(path):
+            raise WorkspaceError(f"Destination {destination!r} already exists.")
+
+        staged = Path(tempfile.mkdtemp(prefix=".archive-install-", dir=root))
+        published = False
+        file_count = 0
+        total_bytes = 0
+        try:
+            for relative in directories:
+                member = _safe_tree_member(relative)
+                (staged / Path(*member.parts)).mkdir(parents=True, exist_ok=True)
+            for relative, content, mode in files:
+                member = _safe_tree_member(relative)
+                if not isinstance(content, bytes):
+                    raise WorkspaceError("Installed tree content must be bytes.")
+                target = staged / Path(*member.parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    with target.open("xb") as output:
+                        output.write(content)
+                        output.flush()
+                        os.fsync(output.fileno())
+                    os.chmod(target, (mode & 0o777) | 0o600)
+                except FileExistsError as collision:
+                    raise WorkspaceError(
+                        f"Installed tree has conflicting path {relative!r}."
+                    ) from collision
+                file_count += 1
+                total_bytes += len(content)
+
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Re-run containment/link checks after creating parents and before
+            # publication, narrowing the opportunity for a command-created link
+            # to redirect the rename.
+            path = self.resolve(destination)
+            if os.path.lexists(path):
+                raise WorkspaceError(f"Destination {destination!r} already exists.")
+            os.replace(staged, path)
+            published = True
+            return file_count, total_bytes
+        except WorkspaceError:
+            raise
+        except OSError as unwritable:
+            raise WorkspaceError(
+                f"Archive tree could not be installed at {destination!r}: {unwritable}"
+            ) from unwritable
+        finally:
+            if not published:
+                shutil.rmtree(staged, ignore_errors=True)
+
     def delete(self, relative_path: str) -> None:
         """Remove one file or one directory tree from the workspace."""
         path = self.resolve(relative_path)
@@ -914,6 +980,20 @@ def _refuse_symlink_components(root: Path, wanted: PurePosixPath) -> None:
         current = current / part
         if current.is_symlink():
             raise WorkspaceError(f"{wanted.as_posix()!r} crosses a symbolic link.")
+
+
+def _safe_tree_member(relative: str) -> PurePosixPath:
+    """Defensively validate a staged-tree member supplied by an adapter."""
+    if not isinstance(relative, str) or not relative or "\x00" in relative or "\\" in relative:
+        raise WorkspaceError("Installed tree contains an invalid relative path.")
+    member = PurePosixPath(relative)
+    if (
+        member.is_absolute()
+        or any(part in ("", ".", "..") for part in member.parts)
+        or member.as_posix() != relative
+    ):
+        raise WorkspaceError(f"Installed tree path {relative!r} is not normalized and relative.")
+    return member
 
 
 def _replace_text_atomically(path: Path, content: bytes) -> int:

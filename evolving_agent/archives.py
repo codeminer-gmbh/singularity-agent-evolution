@@ -1,4 +1,4 @@
-"""Bounded, extraction-free inspection of ZIP and TAR archives.
+"""Bounded inspection and safe materialization of ZIP and TAR archives.
 
 Archive entries are never written to disk and links are never followed.  Both
 metadata and actual reads are bounded so this is safe to expose directly to a
@@ -12,8 +12,11 @@ import gzip
 import io
 import json
 import lzma
+import re
+import stat
 import tarfile
 import zipfile
+from pathlib import PurePosixPath
 from dataclasses import dataclass
 
 _MAX_MEMBERS = 10_000
@@ -21,6 +24,7 @@ _MAX_TOTAL_DECLARED = 512_000_000
 _MAX_MEMBER_BYTES = 8_000_000
 _MAX_NAME_CHARACTERS = 2_000
 _MAX_TAR_STREAM_BYTES = 64_000_000
+_MAX_EXTRACTED_BYTES = 64_000_000
 
 
 class ArchiveError(Exception):
@@ -33,6 +37,160 @@ class _Entry:
     size: int
     kind: str
     compressed_size: int | None = None
+
+
+@dataclass(frozen=True)
+class ArchiveFile:
+    """One validated regular file ready to be installed in a workspace."""
+
+    path: str
+    content: bytes
+    mode: int
+
+
+@dataclass(frozen=True)
+class ArchiveTree:
+    """A link-free, path-normalized, size-bounded archive tree."""
+
+    files: tuple[ArchiveFile, ...]
+    directories: tuple[str, ...]
+    kind: str
+    total_bytes: int
+
+
+def materialize_archive(data: bytes, filename: str) -> ArchiveTree:
+    """Read an entire archive into a validated, bounded, link-free tree.
+
+    Parsing untrusted metadata is separate from writing the workspace. The
+    caller can stage the complete tree and publish it with one rename, so a CRC
+    error or malformed late member cannot leave a half-extracted destination.
+    """
+    try:
+        if zipfile.is_zipfile(io.BytesIO(data)):
+            return _materialize_zip(data)
+        tar_data = _bounded_tar_data(data)
+        if _is_tar(tar_data):
+            return _materialize_tar(tar_data)
+        raise ArchiveError(
+            f"{filename!r} is not a supported ZIP or TAR archive "
+            "(compressed TAR variants such as .tar.gz are supported)."
+        )
+    except ArchiveError:
+        raise
+    except (OSError, EOFError, ValueError, tarfile.TarError, zipfile.BadZipFile) as malformed:
+        raise ArchiveError(f"{filename!r} is a malformed archive: {malformed}") from malformed
+
+
+def _materialize_zip(data: bytes) -> ArchiveTree:
+    files: list[ArchiveFile] = []
+    directories: list[str] = []
+    entries: dict[str, str] = {}
+    total = 0
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        infos = archive.infolist()
+        _validate_count(infos)
+        for info in infos:
+            unix_mode = info.external_attr >> 16
+            if stat.S_ISLNK(unix_mode):
+                raise ArchiveError(f"Archive member {info.filename!r} is a symbolic link; links are not extracted.")
+            is_directory = info.is_dir()
+            path = _safe_member_path(info.filename, is_directory=is_directory)
+            if path is None:
+                continue
+            _register_path(entries, path, "directory" if is_directory else "file")
+            if is_directory:
+                directories.append(path)
+                continue
+            if info.flag_bits & 1:
+                raise ArchiveError(f"Archive member {info.filename!r} is encrypted and cannot be extracted.")
+            total = _checked_extract_total(total, info.file_size, path)
+            with archive.open(info) as source:
+                content = source.read(info.file_size + 1)
+            if len(content) != info.file_size:
+                raise ArchiveError(f"Archive member {path!r} did not yield its declared size.")
+            files.append(ArchiveFile(path, content, (unix_mode & 0o777) | 0o600))
+    _validate_path_conflicts(entries)
+    return ArchiveTree(tuple(files), tuple(directories), "ZIP", total)
+
+
+def _materialize_tar(data: bytes) -> ArchiveTree:
+    files: list[ArchiveFile] = []
+    directories: list[str] = []
+    entries: dict[str, str] = {}
+    total = 0
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+        infos = archive.getmembers()
+        _validate_count(infos)
+        for info in infos:
+            if not (info.isfile() or info.isdir()):
+                raise ArchiveError(
+                    f"Archive member {info.name!r} is {_tar_kind(info)}; only regular files and directories are extracted."
+                )
+            path = _safe_member_path(info.name, is_directory=info.isdir())
+            if path is None:
+                continue
+            _register_path(entries, path, "directory" if info.isdir() else "file")
+            if info.isdir():
+                directories.append(path)
+                continue
+            total = _checked_extract_total(total, info.size, path)
+            source = archive.extractfile(info)
+            if source is None:
+                raise ArchiveError(f"Archive member {path!r} could not be opened.")
+            with source:
+                content = source.read(info.size + 1)
+            if len(content) != info.size:
+                raise ArchiveError(f"Archive member {path!r} did not yield its declared size.")
+            files.append(ArchiveFile(path, content, (info.mode & 0o777) | 0o600))
+    _validate_path_conflicts(entries)
+    return ArchiveTree(tuple(files), tuple(directories), "TAR", total)
+
+
+def _safe_member_path(name: str, *, is_directory: bool) -> str | None:
+    """Normalize a member path, refusing all escape and aliasing syntax."""
+    if not isinstance(name, str) or "\x00" in name or "\\" in name:
+        raise ArchiveError("Archive contains an invalid member path.")
+    if name.startswith("/") or re.match(r"^[A-Za-z]:($|/)", name):
+        raise ArchiveError(f"Archive member {name!r} uses an absolute path.")
+    parts: list[str] = []
+    for part in name.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise ArchiveError(f"Archive member {name!r} would leave the destination.")
+        parts.append(part)
+    if not parts:
+        if is_directory:
+            return None
+        raise ArchiveError(f"Archive member {name!r} has no usable file name.")
+    path = "/".join(parts)
+    if len(path) > _MAX_NAME_CHARACTERS:
+        raise ArchiveError("Archive contains an excessively long member path.")
+    return path
+
+
+def _register_path(entries: dict[str, str], path: str, kind: str) -> None:
+    if path in entries:
+        raise ArchiveError(f"Archive has multiple entries that normalize to {path!r}.")
+    entries[path] = kind
+
+
+def _validate_path_conflicts(entries: dict[str, str]) -> None:
+    for path in entries:
+        parts = path.split("/")
+        for index in range(1, len(parts)):
+            ancestor = "/".join(parts[:index])
+            if entries.get(ancestor) == "file":
+                raise ArchiveError(f"Archive path {path!r} is nested beneath file {ancestor!r}.")
+
+
+def _checked_extract_total(total: int, size: int, path: str) -> int:
+    if size < 0:
+        raise ArchiveError(f"Archive member {path!r} has an invalid negative size.")
+    result = total + size
+    if result > _MAX_EXTRACTED_BYTES:
+        raise ArchiveError("Archive expands beyond the 64 MB extraction limit.")
+    return result
 
 
 def inspect_archive(
