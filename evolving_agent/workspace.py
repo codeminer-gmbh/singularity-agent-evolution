@@ -11,6 +11,7 @@ never listed, so a link a command dropped in the workspace cannot make this
 class read, hash or publish a byte from outside it.
 """
 
+import fnmatch
 import hashlib
 import os
 import shutil
@@ -53,6 +54,23 @@ class FileEntry:
 
     relative_path: str
     byte_size: int
+
+
+@dataclass(frozen=True)
+class DirectoryEntry:
+    """One direct or recursive child reported by a directory browse."""
+
+    relative_path: str
+    is_directory: bool
+    byte_size: int | None
+
+
+@dataclass(frozen=True)
+class DirectoryListing:
+    """A bounded directory browse and whether more matching children exist."""
+
+    entries: tuple[DirectoryEntry, ...]
+    truncated: bool
 
 
 @dataclass(frozen=True)
@@ -240,6 +258,69 @@ class Workspace:
             if len(found) == _MAX_LISTED_FILES:
                 break
         return tuple(found)
+
+    def list_directory(
+        self,
+        relative_path: str = ".",
+        *,
+        recursive: bool = False,
+        max_depth: int = 1,
+        pattern: str | None = None,
+        limit: int = 200,
+    ) -> DirectoryListing:
+        """Browse one directory, including subdirectories and empty directories.
+
+        This lets a caller explore a large or unfamiliar tree incrementally.
+        Symbolic links and generated metadata remain invisible and traversal
+        errors fail closed. ``pattern`` is matched against workspace-relative
+        paths; unmatched directories are still traversed.
+        """
+        directory = self.resolve(relative_path)
+        if not directory.is_dir():
+            raise WorkspaceError(f"{relative_path!r} is not a directory.")
+        root = self._root.resolve()
+        found: list[DirectoryEntry] = []
+        truncated = False
+
+        def visit(parent: Path, depth: int) -> None:
+            nonlocal truncated
+            try:
+                with os.scandir(parent) as iterator:
+                    children = sorted(iterator, key=lambda item: item.name)
+            except OSError as unreadable:
+                raise WorkspaceError(
+                    f"{parent!s} could not be traversed: {unreadable}"
+                ) from unreadable
+            for child in children:
+                child_path = Path(child.path)
+                relative = child_path.relative_to(root)
+                if _is_skipped(relative):
+                    continue
+                try:
+                    if child.is_symlink():
+                        continue
+                    is_directory = child.is_dir(follow_symlinks=False)
+                    is_file = child.is_file(follow_symlinks=False)
+                    size = child.stat(follow_symlinks=False).st_size if is_file else None
+                except OSError as unreadable:
+                    raise WorkspaceError(
+                        f"{relative.as_posix()!r} could not be inspected: {unreadable}"
+                    ) from unreadable
+                if not is_directory and not is_file:
+                    continue
+                display = relative.as_posix()
+                if pattern is None or fnmatch.fnmatchcase(display, pattern):
+                    if len(found) >= limit:
+                        truncated = True
+                        return
+                    found.append(DirectoryEntry(display, is_directory, size))
+                if is_directory and recursive and depth < max_depth:
+                    visit(child_path, depth + 1)
+                    if truncated:
+                        return
+
+        visit(directory, 1)
+        return DirectoryListing(tuple(found), truncated)
 
     def is_empty(self) -> bool:
         """Report whether the tree holds no file worth improving on."""

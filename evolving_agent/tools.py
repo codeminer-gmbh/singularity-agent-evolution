@@ -79,6 +79,44 @@ class WorkspaceTools:
                 input_schema={"type": "object", "properties": {}, "required": []},
             ),
             ToolDefinition(
+                name="list_directory",
+                description=(
+                    "Browse one workspace directory without dumping the whole tree. "
+                    "Returns files and directories (including empty directories), with "
+                    "optional bounded recursion and shell-style path filtering."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Directory relative to the workspace; defaults to '.'.",
+                            "default": ".",
+                        },
+                        "recursive": {
+                            "type": "boolean",
+                            "description": "Descend into child directories; defaults to false.",
+                            "default": False,
+                        },
+                        "max_depth": {
+                            "type": "integer", "minimum": 1, "maximum": 20,
+                            "description": "Maximum levels to return when recursive; defaults to 5.",
+                            "default": 5,
+                        },
+                        "pattern": {
+                            "type": "string",
+                            "description": "Optional shell-style glob matched against root-relative paths.",
+                        },
+                        "limit": {
+                            "type": "integer", "minimum": 1, "maximum": 500,
+                            "description": "Maximum returned entries; defaults to 200.",
+                            "default": 200,
+                        },
+                    },
+                    "required": [],
+                },
+            ),
+            ToolDefinition(
                 name="inspect_image",
                 description=(
                     "Show a PNG, JPEG, GIF, or WebP workspace image to the model. "
@@ -504,6 +542,7 @@ class WorkspaceTools:
         """
         handlers = {
             "list_files": self._list_files,
+            "list_directory": self._list_directory,
             "inspect_image": self._inspect_image,
             "search_files": self._search_files,
             "web_search": self._web_search,
@@ -565,6 +604,40 @@ class WorkspaceTools:
             f"{listing[:_MAX_LISTING_CHARACTERS]}\n"
             f"... [truncated at {_MAX_LISTING_CHARACTERS} characters]"
         )
+
+    def _list_directory(self, arguments: Mapping[str, Any]) -> str:
+        """Return a focused, optionally recursive directory browse."""
+        path = arguments.get("path", ".")
+        if not isinstance(path, str) or not path.strip():
+            raise ToolFailureError("'path' must be a non-blank string when supplied.")
+        recursive = _boolean_argument(arguments, "recursive", default=False)
+        max_depth = _optional_positive_integer(arguments, "max_depth", maximum=20) or 5
+        limit = _optional_positive_integer(arguments, "limit", maximum=500) or 200
+        pattern_value = arguments.get("pattern")
+        if pattern_value is not None and (
+            not isinstance(pattern_value, str) or not pattern_value.strip()
+        ):
+            raise ToolFailureError("'pattern' must be a non-blank string when supplied.")
+        listing = self._workspace.list_directory(
+            path,
+            recursive=recursive,
+            max_depth=max_depth,
+            pattern=pattern_value,
+            limit=limit,
+        )
+        if not listing.entries:
+            output = "No matching entries."
+        else:
+            lines = []
+            for entry in listing.entries:
+                if entry.is_directory:
+                    lines.append(f"[dir]  {entry.relative_path}/")
+                else:
+                    lines.append(f"[file] {entry.relative_path} ({entry.byte_size} bytes)")
+            output = "\n".join(lines)
+        if listing.truncated:
+            output += f"\n... [truncated at {limit} entries; narrow path or pattern]"
+        return output
 
     def _search_files(self, arguments: Mapping[str, Any]) -> str:
         """Return bounded literal matches with source locations."""
