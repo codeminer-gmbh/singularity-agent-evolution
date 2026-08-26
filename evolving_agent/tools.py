@@ -12,6 +12,7 @@ unhandled exception ends the run.
 """
 
 from collections.abc import Mapping, Sequence
+import difflib
 from dataclasses import dataclass
 from typing import Any
 
@@ -42,6 +43,7 @@ _MAX_COMMAND_ENVIRONMENT_CHARACTERS = 64_000
 _MAX_IMAGE_BYTES = 10_000_000
 _MAX_DATA_BYTES = 32_000_000
 _MAX_DIFF_CHARACTERS = 12_000
+_MAX_UNIFIED_DIFF_CHARACTERS = 80_000
 
 
 @dataclass(frozen=True)
@@ -355,8 +357,8 @@ class WorkspaceTools:
                 description=(
                     "Show files changed since this tool session began, without requiring git. "
                     "Reports additions, modifications, deletions, type changes, byte sizes, and "
-                    "text line counts; supports path scoping and pagination. Use this before "
-                    "finishing to audit the complete change set."
+                    "text line counts, or exact unified patches for review; supports path scoping "
+                    "and pagination. Use this before finishing to audit the complete change set."
                 ),
                 input_schema={
                     "type": "object",
@@ -378,6 +380,19 @@ class WorkspaceTools:
                             "maximum": 500,
                             "description": "Maximum changed files to return; defaults to 200.",
                             "default": 200,
+                        },
+                        "format": {
+                            "type": "string",
+                            "enum": ["summary", "unified"],
+                            "description": "Summary metadata (default), or content-level unified patches for retained UTF-8 files.",
+                            "default": "summary",
+                        },
+                        "context_lines": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 20,
+                            "description": "Unchanged lines around each unified diff hunk; defaults to 3.",
+                            "default": 3,
                         },
                     },
                     "required": [],
@@ -965,12 +980,25 @@ class WorkspaceTools:
         maximum = _optional_positive_integer(
             arguments, "max_results", maximum=500
         ) or 200
+        output_format = arguments.get("format", "summary")
+        if not isinstance(output_format, str) or output_format not in {"summary", "unified"}:
+            raise ToolFailureError("'format' must be either 'summary' or 'unified'.")
+        context_lines = arguments.get("context_lines", 3)
+        if (
+            isinstance(context_lines, bool)
+            or not isinstance(context_lines, int)
+            or not 0 <= context_lines <= 20
+        ):
+            raise ToolFailureError("'context_lines' must be an integer between 0 and 20.")
         changes = self._workspace.diff(self._baseline, relative_path=path)
         total = len(changes)
         if start > total:
             if total == 0 and start == 1:
                 return "No workspace changes since the tool session began. [end of results]"
             return f"No changed file at result {start}. [total changes: {total}; end of results]"
+
+        if output_format == "unified":
+            return self._render_workspace_patch(changes, start, maximum, context_lines)
 
         lines: list[str] = []
         index = start - 1
@@ -1020,6 +1048,83 @@ class WorkspaceTools:
         else:
             footer = f"[showing changes {start}-{end}; {summary}; end of results]"
         return "\n".join((*lines, footer))
+
+    def _render_workspace_patch(
+        self, changes: Sequence[Any], start: int, maximum: int, context_lines: int
+    ) -> str:
+        """Render bounded, file-paginated unified patches from the session baseline."""
+        total = len(changes)
+        pieces: list[str] = []
+        index = start - 1
+        used = 0
+        while index < total and len(pieces) < maximum:
+            change = changes[index]
+            before = change.before
+            after = change.after
+            old_text = before.text if before is not None else ""
+            new_text = after.text if after is not None else ""
+            if (
+                (before is not None and before.text is None)
+                or (after is not None and after.text is None)
+                or "\x00" in old_text
+                or "\x00" in new_text
+            ):
+                piece = (
+                    f"Binary, non-UTF-8, or oversized file changed: "
+                    f"{change.relative_path}\n"
+                )
+            elif change.kind is DiffKind.TYPE_CHANGED:
+                old_kind = before.kind.value if before is not None else "missing"
+                new_kind = after.kind.value if after is not None else "missing"
+                piece = f"Type changed: {change.relative_path} ({old_kind} -> {new_kind})\n"
+            else:
+                from_name = "/dev/null" if before is None else f"a/{change.relative_path}"
+                to_name = "/dev/null" if after is None else f"b/{change.relative_path}"
+                generated = difflib.unified_diff(
+                    old_text.splitlines(keepends=True),
+                    new_text.splitlines(keepends=True),
+                    fromfile=from_name,
+                    tofile=to_name,
+                    n=context_lines,
+                    lineterm="\n",
+                )
+                rendered: list[str] = []
+                for line in generated:
+                    rendered.append(line)
+                    if not line.endswith(("\n", "\r")):
+                        rendered.append("\n\\ No newline at end of file\n")
+                piece = "".join(rendered)
+                if not piece:
+                    action = "added" if before is None else "deleted"
+                    piece = f"Empty UTF-8 file {action}: {change.relative_path}\n"
+
+            separator = 1 if pieces else 0
+            prospective = used + separator + len(piece)
+            if pieces and prospective > _MAX_UNIFIED_DIFF_CHARACTERS - 500:
+                break
+            if prospective > _MAX_UNIFIED_DIFF_CHARACTERS - 500:
+                allowance = max(0, _MAX_UNIFIED_DIFF_CHARACTERS - 650 - used - separator)
+                piece = piece[:allowance] + (
+                    "\n[patch for this file truncated; inspect current content with read_file]\n"
+                )
+            pieces.append(piece.rstrip("\n"))
+            used += separator + len(pieces[-1])
+            index += 1
+
+        end = start + len(pieces) - 1
+        counts = {kind: 0 for kind in DiffKind}
+        for change in changes:
+            counts[change.kind] += 1
+        summary = (
+            f"total={total}: {counts[DiffKind.ADDED]} added, "
+            f"{counts[DiffKind.MODIFIED]} modified, {counts[DiffKind.DELETED]} deleted, "
+            f"{counts[DiffKind.TYPE_CHANGED]} type-changed"
+        )
+        if index < total:
+            footer = f"[showing patches {start}-{end}; {summary}; next_start={end + 1}]"
+        else:
+            footer = f"[showing patches {start}-{end}; {summary}; end of results]"
+        return "\n\n".join((*pieces, footer))
 
     def _code_map(self, arguments: Mapping[str, Any]) -> str:
         """Return a paginated structural map of source without importing it."""
