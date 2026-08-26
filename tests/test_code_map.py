@@ -82,6 +82,100 @@ async def serve(port: int = 8000) -> None:
         with self.assertRaisesRegex(ToolFailureError, "no greater than 500"):
             self.tools.call("code_map", {"max_results": 501})
 
+    def test_maps_polyglot_tree_and_filters_by_symbol(self) -> None:
+        (self.root / "web.ts").write_text(
+            """export interface Request { url: string }
+export async function fetchOne(url: string): Promise<void> {
+  if (url) { console.log(url) }
+}
+export const decode = (value: string) => value;
+""",
+            encoding="utf-8",
+        )
+        (self.root / "server.go").write_text(
+            """package main
+type Server struct{}
+func (s *Server) Serve(port int) error { return nil }
+func main() {}
+""",
+            encoding="utf-8",
+        )
+        (self.root / "lib.rs").write_text(
+            """pub struct Client;
+impl Client {
+    pub async fn send(&self) {}
+}
+pub trait Transport {}
+""",
+            encoding="utf-8",
+        )
+
+        result = self.tools.call("code_map", {"pattern": "*.*"})
+        self.assertIn("web.ts:1: interface Request", result)
+        self.assertIn("web.ts:2: function fetchOne", result)
+        self.assertIn("web.ts:5: function decode", result)
+        self.assertNotIn("function if", result)
+        self.assertIn("server.go:2: type Server", result)
+        self.assertIn("server.go:3: method Serve", result)
+        self.assertIn("server.go:4: function main", result)
+        self.assertIn("lib.rs:1: struct Client", result)
+        self.assertIn("lib.rs:3: function send", result)
+        self.assertIn("lib.rs:5: trait Transport", result)
+
+        filtered = self.tools.call("code_map", {"query": "transport"})
+        self.assertIn("trait Transport", filtered)
+        self.assertNotIn("struct Client", filtered)
+
+    def test_maps_jvm_c_ruby_and_shell_without_mapping_calls(self) -> None:
+        samples = {
+            "Service.java": """public class Service {
+  public String load(int id) {
+    consume(id);
+    return \"ok\";
+  }
+}
+""",
+            "worker.kt": """data class Job(val id: Int)
+suspend fun runJob(job: Job): Unit { println(job) }
+""",
+            "native.c": """typedef struct Item { int id; } Item;
+static int count_items(Item *items) { return 0; }
+""",
+            "task.rb": """module Tasks
+  class Runner
+    def run(value)
+    end
+  end
+end
+""",
+            "build.sh": """#!/bin/sh
+readonly ROOT=/tmp
+build_image() {
+  echo ok
+}
+""",
+        }
+        for name, source in samples.items():
+            (self.root / name).write_text(source, encoding="utf-8")
+
+        result = self.tools.call("code_map", {"pattern": "*.*"})
+        for expected in (
+            "class Service", "function load", "class Job", "function runJob",
+            "type Item", "function count_items", "module Tasks", "class Runner",
+            "function run", "constant ROOT", "function build_image",
+        ):
+            self.assertIn(expected, result)
+        self.assertNotIn("function consume", result)
+        self.assertNotIn("function println", result)
+
+    def test_unsupported_and_binary_source_are_handled(self) -> None:
+        (self.root / "ignored.txt").write_text("def not_source(): pass", encoding="utf-8")
+        (self.root / "bad.ts").write_bytes(b"export function ok() {}\n\xff")
+        result = self.tools.call("code_map", {})
+        self.assertNotIn("not_source", result)
+        self.assertIn("bad.ts: cannot decode source as UTF-8", result)
+        self.assertIn("parse warning", result)
+
     def test_definition_is_published_with_navigation_controls(self) -> None:
         definition = next(d for d in self.tools.definitions() if d.name == "code_map")
         self.assertEqual(
