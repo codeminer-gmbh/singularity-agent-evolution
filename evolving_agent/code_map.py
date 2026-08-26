@@ -168,8 +168,29 @@ def python_symbols(workspace: Workspace, path: str) -> tuple[list[Symbol], str |
     return symbols, None
 
 
-def iter_python_paths(workspace: Workspace, path: str, pattern: str | None):
-    """Yield stable Python paths under a file or directory scope."""
+def iter_source_paths(workspace: Workspace, path: str, pattern: str | None):
+    """Yield stable Python, JS/TS, Go, and Rust paths in a scope."""
+    # Imported lazily to keep polyglot_map free to reuse the Symbol renderer
+    # without an import cycle while this module is being initialized.
+    from .polyglot_map import SOURCE_SUFFIXES
+
+    suffixes = SOURCE_SUFFIXES | {".py"}
     for entry in workspace.matching_entries(path, recursive=True, pattern=pattern):
-        if entry.relative_path.endswith(".py"):
+        if PurePosixPath(entry.relative_path).suffix.lower() in suffixes:
             yield entry.relative_path
+
+
+def source_symbols(workspace: Workspace, path: str) -> tuple[list[Symbol], str | None]:
+    """Map one supported source file without importing or executing it."""
+    if PurePosixPath(path).suffix.lower() == ".py":
+        return python_symbols(workspace, path)
+    from .polyglot_map import polyglot_symbols
+
+    return polyglot_symbols(workspace, path)
+
+
+def iter_python_paths(workspace: Workspace, path: str, pattern: str | None):
+    """Yield stable Python paths (compatibility helper for existing callers)."""
+    for source_path in iter_source_paths(workspace, path, pattern):
+        if source_path.endswith(".py"):
+            yield source_path

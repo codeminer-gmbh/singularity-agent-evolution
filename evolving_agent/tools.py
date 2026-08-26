@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from evolving_agent.archives import ArchiveError, inspect_archive
-from evolving_agent.code_map import iter_python_paths, python_symbols
+from evolving_agent.code_map import iter_source_paths, source_symbols
 from evolving_agent.commands import CommandRunner
 from evolving_agent.documents import DocumentError, extract_document, page_text
 from evolving_agent.data import DataError, inspect_data
@@ -133,18 +133,18 @@ class WorkspaceTools:
             ToolDefinition(
                 name="code_map",
                 description=(
-                    "Map Python structure without executing it. Lists module summaries, "
-                    "classes, functions, methods, async functions, uppercase constants, "
-                    "signatures, source ranges, and short docstrings across a file or tree. "
-                    "Use this first to understand an unfamiliar Python codebase; paginate "
-                    "large results with start."
+                    "Map source structure without executing it. Supports Python, JavaScript/"
+                    "TypeScript, Go, and Rust; lists modules, types, functions, methods, "
+                    "signatures, and source ranges (plus Python constants and docstrings). "
+                    "Use this first to understand an unfamiliar codebase; paginate large "
+                    "results with start."
                 ),
                 input_schema={
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "Python file or directory to map; defaults to the workspace root.",
+                            "description": "Source file or directory to map; defaults to the workspace root.",
                             "default": ".",
                         },
                         "pattern": {
@@ -880,7 +880,7 @@ class WorkspaceTools:
         return "\n".join((*lines, footer))
 
     def _code_map(self, arguments: Mapping[str, Any]) -> str:
-        """Return a paginated structural map of Python source without importing it."""
+        """Return a paginated structural map of supported source without executing it."""
         path = arguments.get("path", ".")
         if not isinstance(path, str) or not path.strip():
             raise ToolFailureError("'path' must be a non-blank string when supplied.")
@@ -900,9 +900,9 @@ class WorkspaceTools:
         # complete symbol list, this stays bounded even on generated source trees.
         content_limit = _MAX_CODE_MAP_CHARACTERS - 500
         stop = False
-        for python_path in iter_python_paths(self._workspace, path, pattern):
+        for source_path in iter_source_paths(self._workspace, path, pattern):
             files += 1
-            symbols, error = python_symbols(self._workspace, python_path)
+            symbols, error = source_symbols(self._workspace, source_path)
             if error:
                 if len(errors) < 10:
                     errors.append(error)
@@ -925,7 +925,7 @@ class WorkspaceTools:
 
         consumed = len(lines)
         if not lines:
-            lines.append("No matching Python symbols.")
+            lines.append("No matching Python or other supported source symbols.")
         for error in errors:
             warning = f"[parse warning: {error[:400]}]"
             if sum(len(line) + 1 for line in lines) + len(warning) < content_limit:
