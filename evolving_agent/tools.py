@@ -20,7 +20,7 @@ from evolving_agent.code_map import iter_python_paths, python_symbols
 from evolving_agent.commands import CommandRunner
 from evolving_agent.documents import DocumentError, extract_document, page_text
 from evolving_agent.data import DataError, inspect_data
-from evolving_agent.images import ImageError, inspect_raster
+from evolving_agent.images import ImageError, inspect_raster, render_raster_view
 from evolving_agent.patches import PatchError, prepare_unified_diff
 from evolving_agent.web import WebFetchError, download_url, fetch_url, web_search
 from evolving_agent.workspace import (
@@ -179,12 +179,25 @@ class WorkspaceTools:
                 description=(
                     "Show a PNG, JPEG, GIF, or WebP workspace image to the model. "
                     "Use this to visually inspect screenshots, plots, diagrams, and photos; "
-                    "binary images cannot be understood with read_file."
+                    "binary images cannot be understood with read_file. Optional pixel crop "
+                    "coordinates zoom into small text or a region; supply x, y, width, and "
+                    "height together. max_dimension bounds the returned view."
                 ),
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "Image path relative to the workspace."}
+                        "path": {"type": "string", "description": "Image path relative to the workspace."},
+                        "x": {"type": "integer", "minimum": 0, "description": "Crop left edge in source pixels."},
+                        "y": {"type": "integer", "minimum": 0, "description": "Crop top edge in source pixels."},
+                        "width": {"type": "integer", "minimum": 1, "description": "Crop width in source pixels."},
+                        "height": {"type": "integer", "minimum": 1, "description": "Crop height in source pixels."},
+                        "max_dimension": {
+                            "type": "integer",
+                            "minimum": 64,
+                            "maximum": 2048,
+                            "default": 2048,
+                            "description": "Longest side of a cropped/resized view; defaults to 2048.",
+                        },
                     },
                     "required": ["path"],
                 },
@@ -743,11 +756,51 @@ class WorkspaceTools:
         data = self._workspace.read_bytes(path, max_bytes=_MAX_IMAGE_BYTES)
         info = inspect_raster(data)
         animation = ", animated" if info.animated else ""
+
+        crop_names = ("x", "y", "width", "height")
+        supplied = [name for name in crop_names if name in arguments]
+        if supplied and len(supplied) != len(crop_names):
+            missing = ", ".join(name for name in crop_names if name not in arguments)
+            raise ToolFailureError(
+                f"image crops require x, y, width, and height together; missing {missing}"
+            )
+        crop = None
+        if supplied:
+            crop = tuple(
+                _required_nonnegative_integer(arguments, name)
+                if name in {"x", "y"}
+                else _required_positive_integer(arguments, name)
+                for name in crop_names
+            )
+        requested_max = arguments.get("max_dimension")
+        if requested_max is not None:
+            maximum = _required_positive_integer(arguments, "max_dimension")
+            if not 64 <= maximum <= 2048:
+                raise ToolFailureError("'max_dimension' must be between 64 and 2048.")
+        else:
+            maximum = 2048
+
+        # Preserve original bytes and format for the common whole-image call.
+        # Specifying max_dimension explicitly requests an overview render even
+        # when no crop is needed.
+        transformed = crop is not None or requested_max is not None
+        if transformed:
+            viewed = render_raster_view(data, info, crop=crop, max_dimension=maximum)
+            detail = (
+                f" crop x={crop[0]}, y={crop[1]}, width={crop[2]}, height={crop[3]};"
+                if crop is not None
+                else " overview;"
+            )
+        else:
+            viewed = data
+            detail = ""
+
         return ImageResult(
-            data,
-            info.mime_type,
-            f"Workspace image {path!r}: {info.width}x{info.height}{animation} "
-            f"{info.mime_type} ({len(data)} bytes).",
+            viewed,
+            "image/png" if transformed else info.mime_type,
+            f"Workspace image {path!r}: {info.width}x{info.height}{animation}{detail} "
+            f"returned as {'PNG view' if transformed else info.mime_type} "
+            f"({len(viewed)} bytes).",
         )
 
     def _inspect_data(self, arguments: Mapping[str, Any]) -> str:
@@ -1294,6 +1347,22 @@ def _command_environment_argument(
             f"(maximum {_MAX_COMMAND_ENVIRONMENT_CHARACTERS} characters)."
         )
     return result
+
+
+def _required_nonnegative_integer(arguments: Mapping[str, Any], key: str) -> int:
+    """Return a strict non-negative integer (not a boolean)."""
+    value = arguments.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ToolFailureError(f"'{key}' must be a non-negative integer.")
+    return value
+
+
+def _required_positive_integer(arguments: Mapping[str, Any], key: str) -> int:
+    """Return a strict positive integer (not a boolean)."""
+    value = arguments.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ToolFailureError(f"'{key}' must be a positive integer.")
+    return value
 
 
 def _optional_positive_integer(

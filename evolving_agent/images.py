@@ -18,6 +18,7 @@ from PIL import Image, UnidentifiedImageError
 
 _MAX_DIMENSION = 16_384
 _MAX_PIXELS = 64_000_000
+_MAX_RENDERED_BYTES = 10_000_000
 
 
 class ImageError(Exception):
@@ -57,6 +58,76 @@ def inspect_raster(data: bytes) -> ImageInfo:
     _safe_dimensions(info.width, info.height)
     _verify_with_decoder(data, info)
     return info
+
+
+def render_raster_view(
+    data: bytes,
+    info: ImageInfo,
+    *,
+    crop: tuple[int, int, int, int] | None = None,
+    max_dimension: int = 2048,
+) -> bytes:
+    """Decode a bounded crop/overview and return it as PNG bytes.
+
+    This is deliberately separate from structural inspection: ordinary image
+    observations forward the original bytes without a potentially expensive
+    decode.  A requested crop gives the model a useful zoom into screenshots
+    and diagrams whose text would otherwise be lost when the whole canvas is
+    scaled for vision input.  The crop tuple is ``(x, y, width, height)`` in
+    source pixels.
+    """
+    if not isinstance(max_dimension, int) or isinstance(max_dimension, bool):
+        raise ImageError("max_dimension must be an integer")
+    if not 64 <= max_dimension <= 4096:
+        raise ImageError("max_dimension must be between 64 and 4096")
+
+    box: tuple[int, int, int, int] | None = None
+    if crop is not None:
+        if (
+            len(crop) != 4
+            or any(not isinstance(value, int) or isinstance(value, bool) for value in crop)
+        ):
+            raise ImageError("crop coordinates must be integers")
+        x, y, width, height = crop
+        if x < 0 or y < 0 or width <= 0 or height <= 0:
+            raise ImageError("crop x/y must be non-negative and width/height must be positive")
+        if x + width > info.width or y + height > info.height:
+            raise ImageError(
+                f"crop ({x}, {y}, {width}, {height}) leaves the "
+                f"{info.width}x{info.height} image"
+            )
+        box = (x, y, x + width, y + height)
+
+    try:
+        with Image.open(BytesIO(data)) as source:
+            # Animated files intentionally expose the first frame. It is a
+            # deterministic still view and avoids decoding an unbounded number
+            # of frames merely to zoom into one region.
+            source.seek(0)
+            view = source.crop(box) if box is not None else source.copy()
+            view.thumbnail((max_dimension, max_dimension), Image.Resampling.LANCZOS)
+            # Palette and CMYK modes can produce surprising or incompatible PNG
+            # payloads. RGB/RGBA retain transparency where it exists.
+            if view.mode not in {"RGB", "RGBA"}:
+                view = view.convert("RGBA" if "A" in view.getbands() else "RGB")
+
+            # Pathological photographic noise can make PNG larger than its
+            # bounded source. Reduce dimensions until the result is safe to
+            # carry through MCP and the model API.
+            while True:
+                output = BytesIO()
+                view.save(output, format="PNG", optimize=True)
+                rendered = output.getvalue()
+                if len(rendered) <= _MAX_RENDERED_BYTES:
+                    return rendered
+                if max(view.size) <= 256:
+                    raise ImageError("the rendered image view exceeds the safe byte limit")
+                next_size = (max(1, view.width * 3 // 4), max(1, view.height * 3 // 4))
+                view = view.resize(next_size, Image.Resampling.LANCZOS)
+    except ImageError:
+        raise
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
+        raise ImageError(f"the image view could not be decoded: {exc}") from exc
 
 
 def _verify_with_decoder(data: bytes, info: ImageInfo) -> None:
