@@ -19,8 +19,10 @@ returns a final response. Web fetches turn HTML into readable linked text and
 extract common downloaded documents (PDF, DOCX, XLSX, PPTX, EPUB, and ODF),
 while bounded binary downloads can be persisted directly to the workspace for
 image inspection, archive analysis, or command-line processing without a
-base64 round trip through model context. Large textual resources can be read in
-explicit character windows. Command calls may
+base64 round trip through model context. A document-visual tool can also list
+and inspect embedded charts, diagrams, screenshots, and JPEG-backed scanned
+PDF pages that text extraction cannot represent. Large textual resources can
+be read in explicit character windows. Command calls may
 select a contained workspace subdirectory, supply standard input, and overlay
 environment variables, so build tools and interactive-style programs can be
 exercised directly without relying on shell syntax.

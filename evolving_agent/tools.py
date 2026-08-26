@@ -18,6 +18,11 @@ from typing import Any
 from evolving_agent.archives import ArchiveError, inspect_archive
 from evolving_agent.commands import CommandRunner
 from evolving_agent.documents import DocumentError, extract_document, page_text
+from evolving_agent.document_images import (
+    DocumentImageError,
+    describe_document_images,
+    extract_document_images,
+)
 from evolving_agent.images import ImageError, inspect_raster
 from evolving_agent.patches import PatchError, prepare_unified_diff
 from evolving_agent.web import WebFetchError, download_url, fetch_url, web_search
@@ -286,6 +291,29 @@ class WorkspaceTools:
                 },
             ),
             ToolDefinition(
+                name="inspect_document_image",
+                description=(
+                    "List or show visual assets embedded in PDF, Office, OpenDocument, or "
+                    "EPUB files. Omit image_number to list numbered images, then request "
+                    "one to inspect charts, diagrams, screenshots, or scanned PDF pages."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Document path relative to the workspace root.",
+                        },
+                        "image_number": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "1-based image from the listing; omit to list images.",
+                        },
+                    },
+                    "required": ["path"],
+                },
+            ),
+            ToolDefinition(
                 name="inspect_archive",
                 description=(
                     "Safely inspect a ZIP or TAR archive (including compressed TAR). "
@@ -511,6 +539,7 @@ class WorkspaceTools:
             "download_url": self._download_url,
             "read_file": self._read_file,
             "read_document": self._read_document,
+            "inspect_document_image": self._inspect_document_image,
             "inspect_archive": self._inspect_archive,
             "write_file": self._write_file,
             "edit_file": self._edit_file,
@@ -531,6 +560,7 @@ class WorkspaceTools:
             WorkspaceError,
             WebFetchError,
             DocumentError,
+            DocumentImageError,
             ArchiveError,
             PatchError,
             ImageError,
@@ -674,6 +704,30 @@ class WorkspaceTools:
             extract_document(data, path),
             start_character=start,
             max_characters=maximum,
+        )
+
+    def _inspect_document_image(self, arguments: Mapping[str, Any]) -> str | ImageResult:
+        """List or return a validated raster asset embedded in a document."""
+        path = _text_argument(arguments, "path")
+        data = self._workspace.read_bytes(path, max_bytes=32_000_000)
+        images = extract_document_images(data, path)
+        number = _optional_positive_integer(arguments, "image_number")
+        if number is None:
+            return describe_document_images(images, path)
+        if number > len(images):
+            if not images:
+                raise ToolFailureError(f"No inspectable embedded images were found in {path!r}.")
+            raise ToolFailureError(
+                f"'image_number' is {number}, but {path!r} has only {len(images)} inspectable image(s)."
+            )
+        image = images[number - 1]
+        animation = ", animated" if image.info.animated else ""
+        return ImageResult(
+            image.data,
+            image.info.mime_type,
+            f"Embedded image {number} from {path!r} ({image.name}): "
+            f"{image.info.width}x{image.info.height}{animation} "
+            f"{image.info.mime_type} ({len(image.data)} bytes).",
         )
 
     def _inspect_archive(self, arguments: Mapping[str, Any]) -> str:
