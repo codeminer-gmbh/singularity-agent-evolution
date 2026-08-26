@@ -22,7 +22,13 @@ from evolving_agent.documents import DocumentError, extract_document, page_text
 from evolving_agent.images import ImageError, inspect_raster
 from evolving_agent.patches import PatchError, prepare_unified_diff
 from evolving_agent.web import WebFetchError, download_url, fetch_url, web_search
-from evolving_agent.workspace import ExactTextEdit, Workspace, WorkspaceError
+from evolving_agent.workspace import (
+    DiffKind,
+    ExactTextEdit,
+    Workspace,
+    WorkspaceError,
+    WorkspaceManifest,
+)
 
 _MAX_LISTING_CHARACTERS = 8_000
 _MAX_CODE_MAP_CHARACTERS = 16_000
@@ -31,6 +37,7 @@ _MAX_COMMAND_STDIN_CHARACTERS = 250_000
 _MAX_COMMAND_ENVIRONMENT_VARIABLES = 100
 _MAX_COMMAND_ENVIRONMENT_CHARACTERS = 64_000
 _MAX_IMAGE_BYTES = 10_000_000
+_MAX_DIFF_CHARACTERS = 12_000
 
 
 @dataclass(frozen=True)
@@ -68,6 +75,9 @@ class WorkspaceTools:
         """
         self._workspace = workspace
         self._commands = commands
+        # This works even when a task workspace is not a git repository.
+        # Keep the immutable baseline private so callers cannot reset the audit.
+        self._baseline: WorkspaceManifest = workspace.snapshot()
 
     def definitions(self) -> tuple[ToolDefinition, ...]:
         """Return every tool this agent publishes, in a stable order."""
@@ -202,6 +212,39 @@ class WorkspaceTools:
                         },
                     },
                     "required": ["query"],
+                },
+            ),
+            ToolDefinition(
+                name="workspace_diff",
+                description=(
+                    "Show files changed since this tool session began, without requiring git. "
+                    "Reports additions, modifications, deletions, type changes, byte sizes, and "
+                    "text line counts; supports path scoping and pagination. Use this before "
+                    "finishing to audit the complete change set."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "File or directory scope; defaults to the workspace root.",
+                            "default": ".",
+                        },
+                        "start": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "First 1-based changed file; defaults to 1.",
+                            "default": 1,
+                        },
+                        "max_results": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 500,
+                            "description": "Maximum changed files to return; defaults to 200.",
+                            "default": 200,
+                        },
+                    },
+                    "required": [],
                 },
             ),
             ToolDefinition(
@@ -591,6 +634,7 @@ class WorkspaceTools:
             "code_map": self._code_map,
             "inspect_image": self._inspect_image,
             "search_files": self._search_files,
+            "workspace_diff": self._workspace_diff,
             "web_search": self._web_search,
             "fetch_url": self._fetch_url,
             "download_url": self._download_url,
@@ -676,6 +720,71 @@ class WorkspaceTools:
             footer = f"[showing results {start}-{end}; next_start={end + 1}]"
         else:
             footer = f"[showing results {start}-{end}; end of results]"
+        return "\n".join((*lines, footer))
+
+    def _workspace_diff(self, arguments: Mapping[str, Any]) -> str:
+        """Summarize changes from the immutable session-start manifest."""
+        path = arguments.get("path", ".")
+        if not isinstance(path, str) or not path.strip():
+            raise ToolFailureError("'path' must be a non-blank string when supplied.")
+        start = _optional_positive_integer(arguments, "start") or 1
+        maximum = _optional_positive_integer(
+            arguments, "max_results", maximum=500
+        ) or 200
+        changes = self._workspace.diff(self._baseline, relative_path=path)
+        total = len(changes)
+        if start > total:
+            if total == 0 and start == 1:
+                return "No workspace changes since the tool session began. [end of results]"
+            return f"No changed file at result {start}. [total changes: {total}; end of results]"
+
+        lines: list[str] = []
+        index = start - 1
+        while index < total and len(lines) < maximum:
+            change = changes[index]
+            before = change.before
+            after = change.after
+            if change.kind is DiffKind.ADDED:
+                detail = f"{after.byte_size} bytes" if after else "unknown size"
+                line = f"A {change.relative_path} ({detail})"
+            elif change.kind is DiffKind.DELETED:
+                detail = f"was {before.byte_size} bytes" if before else "previously existed"
+                line = f"D {change.relative_path} ({detail})"
+            elif change.kind is DiffKind.TYPE_CHANGED:
+                old_type = before.kind.value if before else "missing"
+                new_type = after.kind.value if after else "missing"
+                line = f"T {change.relative_path} ({old_type} -> {new_type})"
+            else:
+                assert before is not None and after is not None
+                byte_delta = after.byte_size - before.byte_size
+                byte_text = f"{byte_delta:+d} bytes"
+                if change.added_lines is not None and change.deleted_lines is not None:
+                    detail = (
+                        f"+{change.added_lines}/-{change.deleted_lines} lines, "
+                        f"{byte_text}, now {after.byte_size} bytes"
+                    )
+                else:
+                    detail = f"binary or non-UTF-8, {byte_text}, now {after.byte_size} bytes"
+                line = f"M {change.relative_path} ({detail})"
+            prospective = sum(len(item) + 1 for item in lines) + len(line)
+            if lines and prospective > _MAX_DIFF_CHARACTERS:
+                break
+            lines.append(line)
+            index += 1
+
+        end = start + len(lines) - 1
+        counts = {kind: 0 for kind in DiffKind}
+        for change in changes:
+            counts[change.kind] += 1
+        summary = (
+            f"total={total}: {counts[DiffKind.ADDED]} added, "
+            f"{counts[DiffKind.MODIFIED]} modified, {counts[DiffKind.DELETED]} deleted, "
+            f"{counts[DiffKind.TYPE_CHANGED]} type-changed"
+        )
+        if index < total:
+            footer = f"[showing changes {start}-{end}; {summary}; next_start={end + 1}]"
+        else:
+            footer = f"[showing changes {start}-{end}; {summary}; end of results]"
         return "\n".join((*lines, footer))
 
     def _code_map(self, arguments: Mapping[str, Any]) -> str:

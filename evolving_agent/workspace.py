@@ -11,6 +11,7 @@ never listed, so a link a command dropped in the workspace cannot make this
 class read, hash or publish a byte from outside it.
 """
 
+import difflib
 import hashlib
 import os
 import shutil
@@ -18,12 +19,14 @@ import stat
 import tempfile
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from enum import Enum
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
 _PARENT_SEGMENT = ".."
 
 _MAX_READ_BYTES = 64_000
+_MAX_MANIFEST_TEXT_BYTES = 1_000_000
 """How much of one file a read returns, so a large file cannot fill the context."""
 
 _MAX_LISTED_FILES = 500
@@ -63,6 +66,53 @@ class SearchMatch:
     relative_path: str
     line_number: int
     line: str
+
+
+class EntryKind(Enum):
+    """A safe workspace entry type represented in a manifest."""
+
+    FILE = "file"
+    DIRECTORY = "directory"
+    SYMLINK = "symlink"
+
+
+@dataclass(frozen=True)
+class ManifestEntry:
+    """Immutable metadata sufficient to detect a workspace change."""
+
+    relative_path: str
+    kind: EntryKind
+    byte_size: int
+    digest: str
+    text: str | None
+
+
+@dataclass(frozen=True)
+class WorkspaceManifest:
+    """A point-in-time, sorted snapshot of workspace contents."""
+
+    entries: tuple[ManifestEntry, ...]
+
+
+class DiffKind(Enum):
+    """How one workspace path differs from a prior manifest."""
+
+    ADDED = "added"
+    MODIFIED = "modified"
+    DELETED = "deleted"
+    TYPE_CHANGED = "type_changed"
+
+
+@dataclass(frozen=True)
+class WorkspaceChange:
+    """A deterministic manifest difference for one path."""
+
+    relative_path: str
+    kind: DiffKind
+    before: ManifestEntry | None
+    after: ManifestEntry | None
+    added_lines: int | None = None
+    deleted_lines: int | None = None
 
 
 @dataclass(frozen=True)
@@ -686,6 +736,90 @@ class Workspace:
                 raise WorkspaceError(
                     f"{child.name!r} could not be removed: {undeletable}"
                 ) from undeletable
+
+    def snapshot(self, relative_path: str = ".") -> WorkspaceManifest:
+        """Capture a deterministic manifest of regular files without following links.
+
+        Small UTF-8 files retain text so a later diff can report exact line
+        counts. Larger or binary files retain only size and a content hash.
+        """
+        scope = self.resolve(relative_path)
+        root = self._root.resolve()
+        scope_name = scope.relative_to(root).as_posix()
+        prefix = "" if scope_name == "." else scope_name.rstrip("/") + "/"
+        entries: list[ManifestEntry] = []
+        for file_entry in self.iter_entries():
+            name = file_entry.relative_path
+            if prefix and name != scope_name and not name.startswith(prefix):
+                continue
+            path = self.resolve(name)
+            digest = hashlib.sha256()
+            retained = bytearray() if file_entry.byte_size <= _MAX_MANIFEST_TEXT_BYTES else None
+            try:
+                with path.open("rb") as source:
+                    while chunk := source.read(1024 * 1024):
+                        digest.update(chunk)
+                        if retained is not None:
+                            retained.extend(chunk)
+            except OSError as error:
+                raise WorkspaceError(f"Could not snapshot {name!r}: {error}") from error
+            text: str | None = None
+            if retained is not None:
+                try:
+                    text = bytes(retained).decode("utf-8")
+                except UnicodeDecodeError:
+                    pass
+            entries.append(
+                ManifestEntry(name, EntryKind.FILE, file_entry.byte_size, digest.hexdigest(), text)
+            )
+        return WorkspaceManifest(tuple(entries))
+
+    def diff(
+        self, baseline: WorkspaceManifest, relative_path: str = "."
+    ) -> tuple[WorkspaceChange, ...]:
+        """Compare current files with a prior manifest, optionally within one scope."""
+        scope = self.resolve(relative_path)
+        scope_name = scope.relative_to(self._root.resolve()).as_posix()
+        prefix = "" if scope_name == "." else scope_name.rstrip("/") + "/"
+
+        def in_scope(name: str) -> bool:
+            return not prefix or name == scope_name or name.startswith(prefix)
+
+        before = {
+            item.relative_path: item for item in baseline.entries if in_scope(item.relative_path)
+        }
+        after = {
+            item.relative_path: item
+            for item in self.snapshot().entries
+            if in_scope(item.relative_path)
+        }
+        changes: list[WorkspaceChange] = []
+        for path in sorted(before.keys() | after.keys()):
+            old = before.get(path)
+            new = after.get(path)
+            if old is None:
+                changes.append(WorkspaceChange(path, DiffKind.ADDED, None, new))
+            elif new is None:
+                changes.append(WorkspaceChange(path, DiffKind.DELETED, old, None))
+            elif old.kind is not new.kind:
+                changes.append(WorkspaceChange(path, DiffKind.TYPE_CHANGED, old, new))
+            elif old.digest != new.digest or old.byte_size != new.byte_size:
+                added: int | None = None
+                deleted: int | None = None
+                if old.text is not None and new.text is not None:
+                    matcher = difflib.SequenceMatcher(
+                        None, old.text.splitlines(), new.text.splitlines(), autojunk=False
+                    )
+                    added = deleted = 0
+                    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                        if tag in {"replace", "delete"}:
+                            deleted += i2 - i1
+                        if tag in {"replace", "insert"}:
+                            added += j2 - j1
+                changes.append(
+                    WorkspaceChange(path, DiffKind.MODIFIED, old, new, added, deleted)
+                )
+        return tuple(changes)
 
     def digest(self) -> str:
         """Return a stable digest of every eligible source file."""
