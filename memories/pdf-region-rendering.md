@@ -1,0 +1,3 @@
+# Render PDF regions for visual inspection
+
+Document text extraction cannot recover diagrams, scanned pages, or spatial layout. The built-in `inspect_pdf_image` tool now parses a bounded PDF page tree, safely resolves inherited media/crop boxes and rotation, renders one page through PyMuPDF, and returns the same model-visible image payload as `inspect_image`. It supports PDF-point crop coordinates before resizing, rejects encrypted/malformed or over-limit PDFs, and never follows external paths. Keep PDF parsing bounded independently from renderer behavior and preserve explicit pixel/decoded-image limits.

@@ -1,5 +1,7 @@
+import base64
 import tempfile
 import unittest
+import zlib
 from io import BytesIO
 from pathlib import Path
 
@@ -120,6 +122,109 @@ class ImageInspectionIntegrationTests(unittest.TestCase):
             self.assertIn("valid supported image", invalid.text)
             self.assertTrue(oversized.is_error)
             self.assertIn("dimensions exceed", oversized.text)
+
+
+def _image_pdf(objects):
+    chunks = [b"%PDF-1.4\n"]
+    for number, dictionary, stream in objects:
+        chunks.append(
+            f"{number} 0 obj\n<< {dictionary} /Length {len(stream)} >>\nstream\n".encode()
+            + stream
+            + b"\nendstream\nendobj\n"
+        )
+    chunks.append(b"%%EOF\n")
+    return b"".join(chunks)
+
+
+class PdfImageInspectionIntegrationTests(unittest.TestCase):
+    def test_jpeg_images_are_paged_as_multimodal_content(self):
+        first = BytesIO()
+        second = BytesIO()
+        Image.new("RGB", (7, 5), "red").save(first, format="JPEG")
+        Image.new("RGB", (4, 9), "blue").save(second, format="JPEG")
+        pdf = _image_pdf(
+            [
+                (3, "/Type /XObject /Subtype /Image /Width 7 /Height 5 "
+                    "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode", first.getvalue()),
+                (8, "/Type /XObject /Subtype /Image /Width 4 /Height 9 "
+                    "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode", second.getvalue()),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "scan.pdf").write_bytes(pdf)
+            client = connect(root)
+
+            published = {tool.name: tool for tool in client.list_tools()}
+            self.assertIn("inspect_pdf_image", published)
+            outcome = client.call(
+                "inspect_pdf_image", {"path": "scan.pdf", "image_index": 2}
+            )
+
+            self.assertFalse(outcome.is_error, outcome.text)
+            self.assertIn("PDF image 2/2", outcome.text)
+            self.assertIn("object 8", outcome.text)
+            self.assertIn("last inspectable image", outcome.text)
+            self.assertEqual(outcome.images[0].mime_type, "image/jpeg")
+            with Image.open(BytesIO(outcome.images[0].data)) as viewed:
+                self.assertEqual(viewed.size, (4, 9))
+
+    def test_pdf_ascii85_wrapper_without_opening_marker_is_decoded(self):
+        pixels = bytes((11, 22, 33))
+        # PDF ASCII85 streams conventionally end in ~> but need not start <~.
+        stream = base64.a85encode(zlib.compress(pixels), adobe=True)[2:]
+        pdf = _image_pdf(
+            [(1, "/Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB "
+                  "/BitsPerComponent 8 /Filter [/ASCII85Decode /FlateDecode]", stream)]
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "wrapped.pdf").write_bytes(pdf)
+
+            outcome = connect(root).call(
+                "inspect_pdf_image", {"path": "wrapped.pdf"}
+            )
+
+            self.assertFalse(outcome.is_error, outcome.text)
+            with Image.open(BytesIO(outcome.images[0].data)) as viewed:
+                self.assertEqual(viewed.getpixel((0, 0)), (11, 22, 33))
+
+    def test_flate_pixels_and_png_predictor_are_rendered_to_png(self):
+        # One RGB scanline using PNG Sub filtering (filter byte 1).
+        actual = bytes((10, 20, 30, 40, 50, 60))
+        filtered = bytes((1, 10, 20, 30, 30, 30, 30))
+        stream = zlib.compress(filtered)
+        pdf = _image_pdf(
+            [(1, "/Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB "
+                  "/BitsPerComponent 8 /Filter /FlateDecode "
+                  "/DecodeParms << /Predictor 12 /Colors 3 /Columns 2 >>", stream)]
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "pixels.pdf").write_bytes(pdf)
+            outcome = connect(root).call("inspect_pdf_image", {"path": "pixels.pdf"})
+
+            self.assertFalse(outcome.is_error, outcome.text)
+            self.assertEqual(outcome.images[0].mime_type, "image/png")
+            with Image.open(BytesIO(outcome.images[0].data)) as viewed:
+                self.assertEqual(viewed.tobytes(), actual)
+
+    def test_missing_and_unsupported_images_give_actionable_error(self):
+        stream = zlib.compress(b"pixels")
+        pdf = _image_pdf(
+            [(2, "/Subtype /Image /Width 1 /Height 1 /BitsPerComponent 1 "
+                  "/ColorSpace /DeviceGray /Filter /FlateDecode", stream)]
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "unsupported.pdf").write_bytes(pdf)
+            result = connect(root).call(
+                "inspect_pdf_image", {"path": "unsupported.pdf"}
+            )
+
+            self.assertTrue(result.is_error)
+            self.assertIn("0 inspectable embedded image", result.text)
+            self.assertIn("unsupported 1-bit", result.text)
 
 
 class FakeImageServer:

@@ -22,6 +22,7 @@ from evolving_agent.documents import DocumentError, extract_document, page_text
 from evolving_agent.data import DataError, inspect_data
 from evolving_agent.images import ImageError, inspect_raster, render_raster_view
 from evolving_agent.patches import PatchError, prepare_unified_diff
+from evolving_agent.pdf_images import PdfImageError, extract_pdf_image
 from evolving_agent.web import WebFetchError, download_url, fetch_url, web_search
 from evolving_agent.workspace import (
     DiffKind,
@@ -198,6 +199,31 @@ class WorkspaceTools:
                             "maximum": 2048,
                             "default": 2048,
                             "description": "Longest side of a cropped/resized view; defaults to 2048.",
+                        },
+                    },
+                    "required": ["path"],
+                },
+            ),
+            ToolDefinition(
+                name="inspect_pdf_image",
+                description=(
+                    "Visually inspect an embedded raster image from a PDF without extracting "
+                    "files. Useful for scanned PDFs, charts, diagrams, and photographs that "
+                    "read_document cannot interpret. Images use 1-based PDF object order; "
+                    "the result reports the total so call again with the next image_index."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "PDF path relative to the workspace.",
+                        },
+                        "image_index": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "default": 1,
+                            "description": "1-based inspectable embedded image; defaults to 1.",
                         },
                     },
                     "required": ["path"],
@@ -716,6 +742,7 @@ class WorkspaceTools:
             "list_files": self._list_files,
             "code_map": self._code_map,
             "inspect_image": self._inspect_image,
+            "inspect_pdf_image": self._inspect_pdf_image,
             "inspect_data": self._inspect_data,
             "search_files": self._search_files,
             "workspace_diff": self._workspace_diff,
@@ -747,9 +774,30 @@ class WorkspaceTools:
             ArchiveError,
             PatchError,
             ImageError,
+            PdfImageError,
             DataError,
         ) as refused:
             raise ToolFailureError(str(refused)) from refused
+
+    def _inspect_pdf_image(self, arguments: Mapping[str, Any]) -> ImageResult:
+        """Return one embedded PDF image directly as multimodal content."""
+        path = _text_argument(arguments, "path")
+        index = _optional_positive_integer(arguments, "image_index") or 1
+        data = self._workspace.read_bytes(path, max_bytes=32_000_000)
+        image = extract_pdf_image(data, index)
+        navigation = (
+            f" Call again with image_index={index + 1} for the next image."
+            if index < image.total
+            else " This is the last inspectable image."
+        )
+        return ImageResult(
+            data=image.data,
+            mime_type=image.mime_type,
+            description=(
+                f"PDF image {image.index}/{image.total} from object {image.object_number}: "
+                f"{image.width}x{image.height}, {image.mime_type}.{navigation}"
+            ),
+        )
 
     def _inspect_image(self, arguments: Mapping[str, Any]) -> ImageResult:
         """Return a bounded, signature-checked image as multimodal content."""
