@@ -92,6 +92,7 @@ class SearchReport:
     files_searched: int
     bytes_searched: int
     truncated: bool
+    has_more: bool = False
 
 
 def _refuse_root_symlink_components(root: Path) -> None:
@@ -525,40 +526,44 @@ class Workspace:
         *,
         relative_path: str = ".",
         case_sensitive: bool = True,
+        pattern: str | None = None,
+        start: int = 1,
+        max_results: int = _MAX_SEARCH_MATCHES,
     ) -> SearchReport:
-        """Find literal text in a file or subtree without following links.
+        """Find a page of literal matches without following links.
 
-        Search is intentionally bounded.  Its report says when either input or
-        matches were cut off, allowing the caller to narrow the path or query.
-        Undecodable bytes are replaced for inspection rather than making one
-        generated or partly-binary file abort a source-tree search.
+        ``pattern`` follows :meth:`matching_entries` semantics and ``start`` is
+        a one-based match offset, not a line number. Explicit pagination makes
+        occurrences after the old fixed first-200 window reachable.
+
+        Search is intentionally bounded. Its report distinguishes a known next
+        page from an input byte/line cutoff, allowing the caller either to
+        advance ``start`` or narrow the path, pattern, or query.
         """
         if not query:
             raise WorkspaceError("A non-empty search query is required.")
-        target = self.resolve(relative_path)
-        if target.is_file():
-            candidates: Iterator[Path] = iter((target,))
-        elif target.is_dir():
-            candidates = _contained_paths(target)
-        else:
-            raise WorkspaceError(
-                f"{relative_path!r} is not a file or directory in the workspace."
-            )
+        if start < 1:
+            raise WorkspaceError("Search start must be at least 1.")
+        if not 1 <= max_results <= 500:
+            raise WorkspaceError("Search max_results must be between 1 and 500.")
+        if pattern is not None and not pattern:
+            raise WorkspaceError("Search pattern must not be empty when supplied.")
 
-        root = self._root.resolve()
         needle = query if case_sensitive else query.casefold()
         matches: list[SearchMatch] = []
+        matching = 0
         files_searched = 0
         bytes_searched = 0
         truncated = False
-        for path in candidates:
-            relative = path.relative_to(root)
-            if _is_skipped(relative):
-                continue
+        has_more = False
+        entries = self.matching_entries(relative_path, pattern=pattern)
+        for entry in entries:
             if bytes_searched >= _MAX_SEARCH_BYTES:
                 truncated = True
                 break
             files_searched += 1
+            relative = PurePosixPath(entry.relative_path)
+            path = self.resolve(entry.relative_path)
             try:
                 with path.open("rb") as source:
                     for line_number, raw_line in enumerate(source, 1):
@@ -573,16 +578,21 @@ class Workspace:
                         )
                         haystack = searchable if case_sensitive else searchable.casefold()
                         if needle in haystack:
-                            matches.append(
-                                SearchMatch(
-                                    relative.as_posix(),
-                                    line_number,
-                                    searchable.rstrip("\r\n")[:500],
+                            matching += 1
+                            if matching >= start:
+                                if len(matches) == max_results:
+                                    # Read one match beyond the page so a
+                                    # reported next page is known to exist.
+                                    has_more = True
+                                    truncated = True
+                                    break
+                                matches.append(
+                                    SearchMatch(
+                                        relative.as_posix(),
+                                        line_number,
+                                        searchable.rstrip("\r\n")[:500],
+                                    )
                                 )
-                            )
-                            if len(matches) == _MAX_SEARCH_MATCHES:
-                                truncated = True
-                                break
                         if consumed < len(raw_line):
                             truncated = True
                             break
@@ -590,9 +600,9 @@ class Workspace:
                 raise WorkspaceError(
                     f"{relative.as_posix()!r} could not be searched: {unreadable}"
                 ) from unreadable
-            if truncated:
+            if has_more or bytes_searched >= _MAX_SEARCH_BYTES:
                 break
-        return SearchReport(tuple(matches), files_searched, bytes_searched, truncated)
+        return SearchReport(tuple(matches), files_searched, bytes_searched, truncated, has_more)
 
     def write_text(self, relative_path: str, content: str) -> int:
         """Write one file, creating the directories it needs."""
