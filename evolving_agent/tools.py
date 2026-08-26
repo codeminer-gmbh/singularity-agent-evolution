@@ -19,7 +19,7 @@ from evolving_agent.archives import ArchiveError, inspect_archive
 from evolving_agent.code_map import iter_python_paths, python_symbols
 from evolving_agent.commands import CommandRunner
 from evolving_agent.documents import DocumentError, extract_document, page_text
-from evolving_agent.images import ImageError, inspect_raster
+from evolving_agent.images import ImageError, inspect_raster, render_raster
 from evolving_agent.patches import PatchError, prepare_unified_diff
 from evolving_agent.web import WebFetchError, download_url, fetch_url, web_search
 from evolving_agent.workspace import ExactTextEdit, Workspace, WorkspaceError
@@ -166,13 +166,34 @@ class WorkspaceTools:
                 name="inspect_image",
                 description=(
                     "Show a PNG, JPEG, GIF, or WebP workspace image to the model. "
-                    "Use this to visually inspect screenshots, plots, diagrams, and photos; "
-                    "binary images cannot be understood with read_file."
+                    "Use crop to zoom into dense screenshots, plots, diagrams, or photos, "
+                    "and frame to inspect animations. Crop coordinates use the displayed, "
+                    "orientation-corrected image. Without view options the original is returned."
                 ),
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "Image path relative to the workspace."}
+                        "path": {"type": "string", "description": "Image path relative to the workspace."},
+                        "crop": {
+                            "type": "object",
+                            "description": "Optional displayed-image rectangle to inspect.",
+                            "properties": {
+                                "x": {"type": "integer", "minimum": 0},
+                                "y": {"type": "integer", "minimum": 0},
+                                "width": {"type": "integer", "minimum": 1},
+                                "height": {"type": "integer", "minimum": 1},
+                            },
+                            "required": ["x", "y", "width", "height"],
+                            "additionalProperties": False,
+                        },
+                        "frame": {
+                            "type": "integer", "minimum": 0,
+                            "description": "Zero-based animation frame; defaults to 0."
+                        },
+                        "max_dimension": {
+                            "type": "integer", "minimum": 256, "maximum": 4096,
+                            "description": "Longest returned side for a processed view; defaults to 2048."
+                        },
                     },
                     "required": ["path"],
                 },
@@ -623,16 +644,53 @@ class WorkspaceTools:
             raise ToolFailureError(str(refused)) from refused
 
     def _inspect_image(self, arguments: Mapping[str, Any]) -> ImageResult:
-        """Return a bounded, signature-checked image as multimodal content."""
+        """Return an original image or a bounded crop/frame as multimodal content."""
         path = _text_argument(arguments, "path")
         data = self._workspace.read_bytes(path, max_bytes=_MAX_IMAGE_BYTES)
         info = inspect_raster(data)
         animation = ", animated" if info.animated else ""
+
+        # Preserve exact original bytes for the common case. Besides avoiding
+        # needless lossy work, this keeps small images at their full resolution.
+        processing = any(key in arguments for key in ("crop", "frame", "max_dimension"))
+        if not processing:
+            return ImageResult(
+                data,
+                info.mime_type,
+                f"Workspace image {path!r}: {info.width}x{info.height}{animation} "
+                f"{info.mime_type} ({len(data)} bytes).",
+            )
+
+        frame = arguments.get("frame", 0)
+        if not isinstance(frame, int) or isinstance(frame, bool) or frame < 0:
+            raise ToolFailureError("'frame' must be a non-negative integer when supplied.")
+        maximum = arguments.get("max_dimension", 2048)
+        if not isinstance(maximum, int) or isinstance(maximum, bool):
+            raise ToolFailureError("'max_dimension' must be an integer when supplied.")
+
+        crop_value = arguments.get("crop")
+        crop = None
+        if crop_value is not None:
+            if not isinstance(crop_value, Mapping):
+                raise ToolFailureError("'crop' must be an object with x, y, width, and height.")
+            required = ("x", "y", "width", "height")
+            if set(crop_value) != set(required):
+                raise ToolFailureError("'crop' must contain exactly x, y, width, and height.")
+            values = tuple(crop_value[key] for key in required)
+            if any(not isinstance(value, int) or isinstance(value, bool) for value in values):
+                raise ToolFailureError("crop x, y, width, and height must be integers.")
+            crop = values
+
+        rendered = render_raster(
+            data, info, crop=crop, frame=frame, max_dimension=maximum
+        )
+        crop_note = f", crop {rendered.crop}" if rendered.crop is not None else ""
         return ImageResult(
-            data,
-            info.mime_type,
-            f"Workspace image {path!r}: {info.width}x{info.height}{animation} "
-            f"{info.mime_type} ({len(data)} bytes).",
+            rendered.data,
+            rendered.mime_type,
+            f"Workspace image view {path!r}: {rendered.width}x{rendered.height}, "
+            f"frame {rendered.frame + 1}/{rendered.frame_count}{crop_note}, "
+            f"{rendered.mime_type} ({len(rendered.data)} bytes).",
         )
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:

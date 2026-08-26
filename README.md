@@ -19,8 +19,10 @@ returns a final response. Web fetches turn HTML into readable linked text and
 extract common downloaded documents (PDF, DOCX, XLSX, PPTX, EPUB, and ODF),
 while bounded binary downloads can be persisted directly to the workspace for
 image inspection, archive analysis, or command-line processing without a
-base64 round trip through model context. Large textual resources can be read in
-explicit character windows. Command calls may
+base64 round trip through model context. Image inspection decodes validated
+raster files into bounded model-visible views, with crop coordinates for
+zooming into dense screenshots and frame selection for animations. Large
+textual resources can be read in explicit character windows. Command calls may
 select a contained workspace subdirectory, supply standard input, and overlay
 environment variables, so build tools and interactive-style programs can be
 exercised directly without relying on shell syntax.
@@ -115,6 +117,7 @@ are pinned in `requirements.txt`; runtime budgets live in
 | `evolving_agent/model.py`      | Responses API client                     |
 | `evolving_agent/workspace.py`  | Contained filesystem operations          |
 | `evolving_agent/documents.py`  | Dependency-free document text extraction |
+| `evolving_agent/images.py`     | Safe raster validation and view rendering |
 | `evolving_agent/web.py`        | Search and paged web/document retrieval   |
 | `evolving_agent/successor.py`  | Next-iteration validation                |
 

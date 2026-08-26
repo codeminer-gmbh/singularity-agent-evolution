@@ -14,10 +14,11 @@ import zlib
 from dataclasses import dataclass
 from io import BytesIO
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 _MAX_DIMENSION = 16_384
 _MAX_PIXELS = 64_000_000
+_MAX_RENDERED_BYTES = 10_000_000
 
 
 class ImageError(Exception):
@@ -30,6 +31,109 @@ class ImageInfo:
     width: int
     height: int
     animated: bool = False
+
+
+@dataclass(frozen=True)
+class RenderedImage:
+    """A model-friendly view derived from a validated source image."""
+
+    data: bytes
+    mime_type: str
+    width: int
+    height: int
+    frame: int
+    frame_count: int
+    crop: tuple[int, int, int, int] | None
+
+
+def render_raster(
+    data: bytes,
+    info: ImageInfo,
+    *,
+    crop: tuple[int, int, int, int] | None = None,
+    frame: int = 0,
+    max_dimension: int = 2048,
+) -> RenderedImage:
+    """Decode, crop, and downscale one view for visual inspection.
+
+    Callers first validate the complete untrusted container and its canvas
+    bounds with :func:`inspect_raster`, and only then opt into decoding.
+    Cropping lets a model zoom into dense screenshots and diagrams instead of
+    repeatedly receiving an unreadably scaled whole image.
+    """
+    if not isinstance(info, ImageInfo):
+        raise ImageError("image metadata must come from inspect_raster")
+    if not isinstance(frame, int) or isinstance(frame, bool) or frame < 0:
+        raise ImageError("image frame must be a non-negative integer")
+    if not isinstance(max_dimension, int) or isinstance(max_dimension, bool):
+        raise ImageError("maximum image dimension must be an integer")
+    if not 256 <= max_dimension <= 4096:
+        raise ImageError("maximum image dimension must be between 256 and 4096")
+
+    try:
+        with Image.open(BytesIO(data)) as source:
+            frame_count = int(getattr(source, "n_frames", 1))
+            if frame >= frame_count:
+                raise ImageError(
+                    f"frame {frame} does not exist; valid frames are 0 through {frame_count - 1}"
+                )
+            source.seek(frame)
+            # Coordinates follow the orientation viewers use, rather than an
+            # unrotated JPEG storage canvas.
+            view = ImageOps.exif_transpose(source).copy()
+    except ImageError:
+        raise
+    except (EOFError, OSError, SyntaxError, ValueError) as exc:
+        raise ImageError(f"the requested image view could not be decoded: {exc}") from exc
+
+    applied_crop = None
+    if crop is not None:
+        x, y, width, height = crop
+        if x < 0 or y < 0 or width <= 0 or height <= 0:
+            raise ImageError("crop x/y must be non-negative and width/height must be positive")
+        if x + width > view.width or y + height > view.height:
+            raise ImageError(
+                f"crop ({x}, {y}, {width}, {height}) exceeds the displayed "
+                f"image bounds {view.width}x{view.height}"
+            )
+        view = view.crop((x, y, x + width, y + height))
+        applied_crop = crop
+
+    if max(view.size) > max_dimension:
+        view.thumbnail((max_dimension, max_dimension), Image.Resampling.LANCZOS)
+
+    # PNG preserves screenshot text and transparency. Pathological noisy PNGs
+    # can exceed the input/API payload bound, so fall back to a compact JPEG.
+    output = BytesIO()
+    if view.mode not in ("1", "L", "LA", "P", "RGB", "RGBA"):
+        view = view.convert("RGBA" if "A" in view.getbands() else "RGB")
+    view.save(output, format="PNG", optimize=True)
+    mime_type = "image/png"
+    if output.tell() > _MAX_RENDERED_BYTES:
+        background = Image.new("RGB", view.size, "white")
+        if "A" in view.getbands():
+            background.paste(view, mask=view.getchannel("A"))
+        else:
+            background.paste(view.convert("RGB"))
+        # High-entropy 4096px views can still produce very large JPEGs. Keep
+        # shrinking until the actual encoded representation satisfies the hard
+        # payload bound rather than assuming a quality setting will do so.
+        while True:
+            output = BytesIO()
+            background.save(output, format="JPEG", quality=85, optimize=True)
+            if output.tell() <= _MAX_RENDERED_BYTES:
+                break
+            next_size = (
+                max(1, int(background.width * 0.8)),
+                max(1, int(background.height * 0.8)),
+            )
+            background.thumbnail(next_size, Image.Resampling.LANCZOS)
+        view = background
+        mime_type = "image/jpeg"
+    return RenderedImage(
+        output.getvalue(), mime_type, view.width, view.height,
+        frame, frame_count, applied_crop,
+    )
 
 
 def inspect_raster(data: bytes) -> ImageInfo:
