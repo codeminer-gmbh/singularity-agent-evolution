@@ -17,8 +17,10 @@ that cannot be built.
 
 import logging
 import tempfile
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from evolving_agent.mcp_client import McpClient, McpError, connect
 from evolving_agent.model import ModelClient, ModelUnavailableError
@@ -28,6 +30,7 @@ from evolving_agent.prompts import (
     improvement_opening,
     probe_instructions,
     probe_opening,
+    probe_review_request,
     repair_opening,
 )
 from evolving_agent.session import Deadline, SessionOutcome, ToolAgentSession
@@ -162,12 +165,19 @@ def run_probe(settings: AgentSettings) -> RunReport:
     except (ModelUnavailableError, McpError) as unreachable:
         return RunReport(succeeded=False, answer="", detail=str(unreachable))
     if outcome.finished and outcome.summary.strip():
+        answer, reviewed = _review_probe_answer(
+            model,
+            outcome.summary.strip(),
+            outcome.conversation,
+            deadline,
+        )
+        suffix = " and one final review" if reviewed else ""
         return RunReport(
             succeeded=True,
-            answer=outcome.summary.strip(),
-            detail=f"answered in {outcome.steps} steps",
+            answer=answer,
+            detail=f"answered in {outcome.steps} steps{suffix}",
         )
-    return _final_answer(model, settings, outcome)
+    return _final_answer(model, settings, outcome, deadline)
 
 
 def _improve(
@@ -304,7 +314,10 @@ def _restored(
 
 
 def _final_answer(
-    model: ModelClient, settings: AgentSettings, outcome: SessionOutcome
+    model: ModelClient,
+    settings: AgentSettings,
+    outcome: SessionOutcome,
+    deadline: Deadline,
 ) -> RunReport:
     """Ask once more for an answer when the session ran out before giving one.
 
@@ -331,7 +344,7 @@ def _final_answer(
         return RunReport(
             succeeded=False, answer="", detail=f"{outcome.reason}; {unreachable}"
         )
-    if not reply.text:
+    if not reply.text.strip():
         # An empty artifact where a judgment was expected is worse than a run
         # that says it produced nothing, because only one of the two is legible.
         return RunReport(
@@ -339,11 +352,52 @@ def _final_answer(
             answer="",
             detail=f"{outcome.reason}, and the last exchange answered nothing",
         )
+    # Do not review this answer again.  This is already the emergency,
+    # tool-free synthesis exchange reserved for a session that exhausted its
+    # budget; adding another could overrun the orchestrator's final headroom.
     return RunReport(
         succeeded=True,
-        answer=reply.text,
+        answer=reply.text.strip(),
         detail=f"answered after {outcome.steps} steps, because {outcome.reason}",
     )
+
+
+def _review_probe_answer(
+    model: ModelClient,
+    candidate: str,
+    history: Sequence[Mapping[str, Any]],
+    deadline: Deadline,
+) -> tuple[str, bool]:
+    """Conservatively audit a probe answer without risking a good candidate.
+
+    A second, tool-free pass has a different objective from the exploratory
+    tool loop: inspect the proposed deliverable for unsupported conclusions,
+    omissions, and presentation errors.  It is strictly best effort.  A late,
+    unavailable, empty, or protocol-confused reviewer can never turn a
+    successful probe into one that emits no answer.
+    """
+    if deadline.expired():
+        _LOG.info("Skipping answer review because the probe budget is spent.")
+        return candidate, False
+    conversation = list(history)
+    conversation.append({"role": "user", "content": probe_review_request()})
+    try:
+        reply = model.reply(conversation=conversation)
+    except Exception:
+        # This optional quality pass sits after a complete answer.  Keep the
+        # answer even for an unexpected compatible-gateway or adapter defect;
+        # main's broad recovery would otherwise discard valuable completed
+        # work merely because refinement failed.
+        _LOG.exception("The optional final answer review failed; using the candidate.")
+        return candidate, False
+    reviewed = reply.text.strip()
+    if not reviewed or reply.tool_calls:
+        _LOG.warning(
+            "The optional answer review was empty or requested unavailable tools; "
+            "using the candidate."
+        )
+        return candidate, False
+    return reviewed, True
 
 
 def _listing(workspace: Workspace) -> str:

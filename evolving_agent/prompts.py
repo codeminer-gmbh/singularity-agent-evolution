@@ -176,3 +176,22 @@ def final_answer_request() -> str:
         "You are out of steps. Give your complete final answer now, as plain "
         "text, with nothing left implicit."
     )
+
+
+def probe_review_request() -> str:
+    """Ask for a conservative final audit of an already complete answer.
+
+    The review is deliberately tool-free and best effort.  Its purpose is to
+    catch unsupported claims, omissions, calculation mistakes, and answer-only
+    presentation failures—not to restart the task or reward gratuitous edits.
+    """
+    return (
+        "Audit the candidate answer in your immediately preceding response "
+        "against the exact original user task and the evidence gathered in "
+        "this conversation. Check correctness, completeness, internal "
+        "consistency, and whether it is self-contained for a reader who sees "
+        "only the answer. Do not invent facts or claim checks that were not "
+        "performed. Return only the complete answer that should be delivered, "
+        "with no review commentary or preamble. If the candidate is already "
+        "right, return it unchanged."
+    )

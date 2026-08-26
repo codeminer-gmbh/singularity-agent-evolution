@@ -155,7 +155,19 @@ class ToolAgentSession:
             if not reply.tool_calls:
                 if reply.text:
                     _LOG.info("Step %s: done", steps)
-                    return SessionOutcome(True, reply.text, steps, "the agent reported that the work was done", tuple(_recent(conversation)))
+                    # Retain the completed assistant turn as well as the work
+                    # leading to it.  Besides making SessionOutcome an honest
+                    # transcript, this lets probe mode perform a best-effort
+                    # editorial review without restating (and potentially
+                    # distorting) the candidate answer.
+                    conversation.extend(_carried_output(reply))
+                    return SessionOutcome(
+                        True,
+                        reply.text,
+                        steps,
+                        "the agent reported that the work was done",
+                        tuple(_recent(conversation)),
+                    )
                 # Keep even a blank response when supplied: it may contain
                 # provider reasoning needed to make the nudge valid.
                 conversation.extend(_carried_output(reply))
@@ -317,13 +329,18 @@ def _carried_output(reply: ModelReply) -> list[dict[str, Any]]:
     """Copy a provider turn which :func:`_reply_problem` has validated."""
     if reply.output:
         return [dict(item) for item in reply.output]
-    # ModelClient always supplies output.  The fallback keeps the protocol
-    # usable for a small alternate Replies implementation rather than emitting
-    # result items whose calls are absent.
-    return [
-        {"type": "function_call", "call_id": call.identifier, "name": call.name, "arguments": call.arguments}
-        for call in reply.tool_calls
-    ]
+    # ModelClient always supplies output.  These fallbacks keep the protocol
+    # usable for small alternate Replies implementations.  In particular, a
+    # completed text turn must be represented in a returned transcript rather
+    # than silently disappearing just because an adapter omitted raw output.
+    if reply.tool_calls:
+        return [
+            {"type": "function_call", "call_id": call.identifier, "name": call.name, "arguments": call.arguments}
+            for call in reply.tool_calls
+        ]
+    if reply.text:
+        return [{"role": "assistant", "content": reply.text}]
+    return []
 
 
 def _observe(tools: Tools, call: ToolCall) -> ToolObservation:
