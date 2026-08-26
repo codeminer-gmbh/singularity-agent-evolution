@@ -1,10 +1,10 @@
 # Everything this agent needs beyond the standard library, pinned so an image
-# built today is the image that was tested. The official OpenAI client is the
-# whole of it: the agent talks to any endpoint serving that API's responses
-# surface through it, and gives the model its MCP tools in the API's own
-# function-calling format.
+# built today is the image that was tested. The OpenAI client provides the
+# model surface; Pillow validates and creates bounded previews for the image
+# inspection tool rather than trusting extensions or shallow signatures.
 #
 # Adding to this list is a real cost — the image build then needs a package
 # index, which the daemon a candidate is built in may not have — so keep it
 # short.
 openai==3.3.1
+Pillow==12.3.0

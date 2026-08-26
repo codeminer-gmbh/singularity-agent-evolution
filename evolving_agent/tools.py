@@ -18,6 +18,7 @@ from typing import Any
 from evolving_agent.archives import ArchiveError, inspect_archive
 from evolving_agent.commands import CommandRunner
 from evolving_agent.documents import DocumentError, extract_document, page_text
+from evolving_agent.images import ImageError, inspect_raster
 from evolving_agent.patches import PatchError, prepare_unified_diff
 from evolving_agent.web import WebFetchError, fetch_url, web_search
 from evolving_agent.workspace import ExactTextEdit, Workspace, WorkspaceError
@@ -50,19 +51,6 @@ class ToolDefinition:
     name: str
     description: str
     input_schema: dict[str, Any]
-
-
-def _image_mime(data: bytes) -> str | None:
-    """Identify model-supported raster formats from signatures, not suffixes."""
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if data.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if data.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif"
-    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
-    return None
 
 
 class WorkspaceTools:
@@ -505,19 +493,21 @@ class WorkspaceTools:
             )
         try:
             return handler(arguments)
-        except (WorkspaceError, WebFetchError, DocumentError, ArchiveError, PatchError) as refused:
+        except (WorkspaceError, WebFetchError, DocumentError, ArchiveError, PatchError, ImageError) as refused:
             raise ToolFailureError(str(refused)) from refused
 
     def _inspect_image(self, arguments: Mapping[str, Any]) -> ImageResult:
         """Return a bounded, signature-checked image as multimodal content."""
-        path = _required_string(arguments, "path")
+        path = _text_argument(arguments, "path")
         data = self._workspace.read_bytes(path, max_bytes=_MAX_IMAGE_BYTES)
-        mime = _image_mime(data)
-        if mime is None:
-            raise ToolFailureError(
-                "The file is not a supported PNG, JPEG, GIF, or WebP image."
-            )
-        return ImageResult(data, mime, f"Workspace image {path!r} ({len(data)} bytes).")
+        info = inspect_raster(data)
+        animation = ", animated" if info.animated else ""
+        return ImageResult(
+            data,
+            info.mime_type,
+            f"Workspace image {path!r}: {info.width}x{info.height}{animation} "
+            f"{info.mime_type} ({len(data)} bytes).",
+        )
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
         """Return the workspace's files, one per line, with their sizes."""
