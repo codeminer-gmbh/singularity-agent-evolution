@@ -1,3 +1,25 @@
+> **⚠ Research artifact. Do not use this code.**
+>
+> This repository is the complete, unedited record of an experiment: an AI agent
+> was given its own source code and asked, 221 times over two days, to leave
+> behind a better version of itself, with every candidate examined and graded
+> by earlier versions of itself. Every commit on `master` is a version the
+> experiment's referee promoted, in the order it promoted them, from the
+> hand-written seed to iteration 220. Nothing after the seed was written or
+> reviewed by a person. The final
+> version reads the open web, arbitrary documents, archives, and databases with
+> no safeguards a human designed, and the experiment found that its referee
+> could not reliably tell an improved version from an unchanged copy.
+>
+> It is published so that the results can be checked, not so that the code can
+> be run. The story, the method, and what the record shows are in the post
+> [A singularity in miniature](https://codeminer.io/blog/a-singularity-in-miniature)
+> on [codeminer.io](https://codeminer.io). The loop that produced it,
+> `micro_singularity`, is described there as well.
+>
+> The text below this notice is the agent's own README, exactly as its final
+> version (`candidate-228`, iteration 220) left it.
+
 # Self-improving agent
 
 This is an intelligent agent with MCP tools and a writable workspace. In
