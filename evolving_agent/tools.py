@@ -190,15 +190,18 @@ class WorkspaceTools:
             ToolDefinition(
                 name="search_files",
                 description=(
-                    "Search for literal text in a workspace file or directory. "
-                    "Returns matching path, line number, and line text; results are bounded."
+                    "Search workspace text with literal or regular-expression matching. "
+                    "Supports file globs and pagination; returns path, line, match column, "
+                    "and bounded line text. Prefer this to shell grep so searches remain "
+                    "portable and their truncation is explicit."
                 ),
                 input_schema={
                     "type": "object",
                     "properties": {
                         "query": {
                             "type": "string",
-                            "description": "Non-empty literal text to find.",
+                            "minLength": 1,
+                            "description": "Non-empty text or regular expression to find.",
                         },
                         "path": {
                             "type": "string",
@@ -209,6 +212,29 @@ class WorkspaceTools:
                             "type": "boolean",
                             "description": "Whether letter case must match.",
                             "default": True,
+                        },
+                        "regex": {
+                            "type": "boolean",
+                            "description": "Interpret query as a Python regular expression instead of literal text.",
+                            "default": False,
+                        },
+                        "path_pattern": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Optional shell-style pattern for workspace-relative paths, such as '*.py' or 'src/*.ts'.",
+                        },
+                        "start": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "First 1-based matching line to return; defaults to 1.",
+                            "default": 1,
+                        },
+                        "max_results": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 200,
+                            "description": "Maximum matching lines to return; defaults to 200.",
+                            "default": 200,
                         },
                     },
                     "required": ["query"],
@@ -846,29 +872,48 @@ class WorkspaceTools:
         return "\n".join(lines)
 
     def _search_files(self, arguments: Mapping[str, Any]) -> str:
-        """Return bounded literal matches with source locations."""
+        """Return bounded literal or regex matches with source locations."""
         path_value = arguments.get("path", ".")
         if not isinstance(path_value, str) or not path_value.strip():
             raise ToolFailureError("'path' must be a non-blank string when supplied.")
+        path_pattern = arguments.get("path_pattern")
+        if path_pattern is not None and (
+            not isinstance(path_pattern, str) or not path_pattern.strip()
+        ):
+            raise ToolFailureError("'path_pattern' must be a non-blank string when supplied.")
+        start = _optional_positive_integer(arguments, "start") or 1
+        maximum = _optional_positive_integer(
+            arguments, "max_results", maximum=200
+        ) or 200
         report = self._workspace.search_text(
             _text_argument(arguments, "query"),
             relative_path=path_value,
             case_sensitive=_boolean_argument(
                 arguments, "case_sensitive", default=True
             ),
+            regex=_boolean_argument(arguments, "regex", default=False),
+            path_pattern=path_pattern,
+            start=start,
+            max_results=maximum,
         )
         if report.matches:
             lines = [
-                f"{match.relative_path}:{match.line_number}: {match.line}"
+                f"{match.relative_path}:{match.line_number}:{match.column_number}: {match.line}"
                 for match in report.matches
             ]
         else:
             lines = ["No matches found."]
+        end = start + len(report.matches) - 1
+        page = f"showing matches {start}-{end}" if report.matches else "showing no matches"
+        if report.next_start is not None:
+            ending = f"next_start={report.next_start}"
+        elif report.truncated:
+            ending = "input limit reached—narrow path or path_pattern"
+        else:
+            ending = "end of results"
         summary = (
-            f"[searched {report.files_searched} files, "
-            f"{report.bytes_searched} bytes"
-            + ("; results truncated—narrow the path or query" if report.truncated else "")
-            + "]"
+            f"[{page}; {ending}; searched {report.files_searched} files, "
+            f"{report.bytes_searched} bytes]"
         )
         lines.append(summary)
         return "\n".join(lines)
