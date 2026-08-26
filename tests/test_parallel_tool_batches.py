@@ -4,7 +4,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from evolving_agent.mcp_client import McpClient, ToolOutcome
+from evolving_agent.mcp_client import McpClient, ToolImage, ToolOutcome
 from evolving_agent.model import ToolCall
 from evolving_agent.session import Deadline, ToolAgentSession
 
@@ -20,6 +20,15 @@ class CoordinatedTools:
             self.entered.append(arguments["value"])
         self.barrier.wait(timeout=1)
         return ToolOutcome(text=arguments["value"], is_error=False)
+
+
+class ImageTools:
+    def call(self, name, arguments):
+        return ToolOutcome(
+            text="Rendered screenshot.png (2 bytes, image/png)",
+            is_error=False,
+            images=(ToolImage(data=b"\x00\xff", mime_type="image/png"),),
+        )
 
 
 class RecordingTools:
@@ -60,6 +69,26 @@ class ParallelToolBatchTests(unittest.TestCase):
 
         self.assertEqual(outputs, ["first", "second"])
         self.assertCountEqual(tools.entered, ["first", "second"])
+
+    def test_image_observation_is_forwarded_as_multimodal_content(self):
+        calls = (ToolCall("image", "inspect_image", "{}"),)
+
+        outputs = self.session(ImageTools())._tool_outputs(calls)
+
+        self.assertEqual(
+            outputs,
+            [[
+                {
+                    "type": "input_text",
+                    "text": "Rendered screenshot.png (2 bytes, image/png)",
+                },
+                {
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64,AP8=",
+                    "detail": "auto",
+                },
+            ]],
+        )
 
     def test_mixed_batch_remains_strictly_serial(self):
         tools = RecordingTools()

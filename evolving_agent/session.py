@@ -5,6 +5,7 @@ That includes function calls and their matching outputs, so a later exchange has
 both the model's reasoning and the evidence gathered on its behalf.
 """
 
+import base64
 import json
 import logging
 import math
@@ -14,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from evolving_agent.mcp_client import McpError, ToolDescription, ToolOutcome
+from evolving_agent.mcp_client import McpError, ToolDescription, ToolImage, ToolOutcome
 from evolving_agent.model import ModelReply, ToolCall, tool_schemas
 
 _LOG = logging.getLogger(__name__)
@@ -40,7 +41,7 @@ history; reporting the refusal lets the model regroup on the next exchange.
 """
 _MAX_PARALLEL_READS = 8
 _READ_ONLY_TOOLS = frozenset(
-    {"list_files", "search_files", "web_search", "fetch_url", "read_file", "read_document"}
+    {"list_files", "inspect_image", "search_files", "web_search", "fetch_url", "read_file", "read_document", "inspect_archive"}
 )
 """Tools whose calls may safely overlap when a provider requests a batch.
 
@@ -66,6 +67,10 @@ class Replies(Protocol):
 class Tools(Protocol):
     def call(self, name: str, arguments: Mapping[str, Any]) -> ToolOutcome:
         """Perform one tool call."""
+
+
+# Responses permits plain text or a content-part list as function output.
+ToolObservation = str | list[dict[str, str]]
 
 
 @dataclass(frozen=True)
@@ -159,7 +164,7 @@ class ToolAgentSession:
         _LOG.info("Session stopped after %s steps: %s", steps, reason)
         return SessionOutcome(False, "", steps, reason, tuple(_recent(conversation)))
 
-    def _tool_outputs(self, calls: Sequence[ToolCall]) -> list[str]:
+    def _tool_outputs(self, calls: Sequence[ToolCall]) -> list[ToolObservation]:
         """Execute a provider batch, overlapping only independent observations.
 
         Responses commonly emits several reads in one turn.  Running those
@@ -184,7 +189,7 @@ class ToolAgentSession:
                 return [future.result() for future in futures]
         return [self._tool_output(call, position) for position, call in indexed]
 
-    def _tool_output(self, call: ToolCall, position: int) -> str:
+    def _tool_output(self, call: ToolCall, position: int) -> ToolObservation:
         """Execute one call, turning every refusal into model-visible text."""
         if position > _MAX_TOOL_CALLS_PER_EXCHANGE:
             return (
@@ -197,7 +202,7 @@ class ToolAgentSession:
             return "Tool call was not run because the session time budget ran out. Give the best final answer now."
         return self._observe(call)
 
-    def _observe(self, call: ToolCall) -> str:
+    def _observe(self, call: ToolCall) -> ToolObservation:
         """Run one model request while containing adapter failures.
 
         Kept as a method because alternative sessions and focused tests use this
@@ -275,7 +280,7 @@ def _carried_output(reply: ModelReply) -> list[dict[str, Any]]:
     ]
 
 
-def _observe(tools: Tools, call: ToolCall) -> str:
+def _observe(tools: Tools, call: ToolCall) -> ToolObservation:
     """Parse, validate, execute, and compact one tool observation."""
     if not isinstance(call.identifier, str) or not call.identifier:
         return "Tool call was not run: it had no usable call identifier."
@@ -301,13 +306,42 @@ def _observe(tools: Tools, call: ToolCall) -> str:
         text = outcome.text
         if not isinstance(text, str) or not isinstance(outcome.is_error, bool):
             raise TypeError("tool adapter returned an invalid ToolOutcome")
+        if not isinstance(outcome.images, tuple) or any(
+            not isinstance(image, ToolImage)
+            or not isinstance(image.data, bytes)
+            or not image.data
+            or image.mime_type not in {"image/png", "image/jpeg", "image/gif", "image/webp"}
+            for image in outcome.images
+        ):
+            raise TypeError("tool adapter returned invalid image content")
+        if outcome.is_error and outcome.images:
+            raise TypeError("failed tool output attached image content")
     except (McpError, TypeError, ValueError) as failed:
         return f"Tool call could not be completed: {failed}"
     except Exception as unexpected:
         _LOG.exception("Unexpected tool adapter failure for %s", call.name)
         return f"Tool call could not be completed due to an unexpected {type(unexpected).__name__}."
     prefix = "Tool error: " if outcome.is_error else ""
-    return prefix + _truncate(text)
+    rendered = prefix + _truncate(text)
+    if not outcome.images:
+        return rendered
+
+    # A self-contained data URL works for local and arbitrary MCP images. The
+    # caption remains a text part so image provenance and accessibility are not
+    # lost when the model consumes the multimodal observation.
+    parts: list[dict[str, str]] = []
+    if rendered:
+        parts.append({"type": "input_text", "text": rendered})
+    for image in outcome.images:
+        encoded = base64.b64encode(image.data).decode("ascii")
+        parts.append(
+            {
+                "type": "input_image",
+                "image_url": f"data:{image.mime_type};base64,{encoded}",
+                "detail": "auto",
+            }
+        )
+    return parts
 
 
 def _truncate(text: str) -> str:
