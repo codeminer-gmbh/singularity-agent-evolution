@@ -13,6 +13,8 @@ unhandled exception ends the run.
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath
+import re
 from typing import Any
 
 from evolving_agent.archives import ArchiveError, inspect_archive
@@ -153,6 +155,39 @@ class WorkspaceTools:
                             "type": "boolean",
                             "description": "Whether letter case must match.",
                             "default": True,
+                        },
+                    },
+                    "required": ["query"],
+                },
+            ),
+            ToolDefinition(
+                name="search_documents",
+                description=(
+                    "Search literal text inside PDF, DOCX, PPTX, XLSX, ODT/ODS/ODP, "
+                    "EPUB, and HTML documents in a workspace file or directory. Returns "
+                    "bounded excerpts and extracted-text character offsets for read_document."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string", "minLength": 1, "maxLength": 1000,
+                            "description": "Non-empty literal text to find in extracted document text.",
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "Document or directory to search; defaults to the workspace root.",
+                            "default": ".",
+                        },
+                        "case_sensitive": {
+                            "type": "boolean",
+                            "description": "Whether letter case must match; defaults to true.",
+                            "default": True,
+                        },
+                        "max_results": {
+                            "type": "integer", "minimum": 1, "maximum": 200,
+                            "description": "Maximum matching excerpts to return; defaults to 50.",
+                            "default": 50,
                         },
                     },
                     "required": ["query"],
@@ -544,6 +579,7 @@ class WorkspaceTools:
             "list_files": self._list_files,
             "inspect_image": self._inspect_image,
             "search_files": self._search_files,
+            "search_documents": self._search_documents,
             "web_search": self._web_search,
             "fetch_url": self._fetch_url,
             "download_url": self._download_url,
@@ -657,6 +693,104 @@ class WorkspaceTools:
             + "]"
         )
         lines.append(summary)
+        return "\n".join(lines)
+
+    def _search_documents(self, arguments: Mapping[str, Any]) -> str:
+        """Extract and search a bounded collection of rich documents on demand."""
+        query = _text_argument(arguments, "query")
+        if len(query) > 1000:
+            raise ToolFailureError("'query' must contain at most 1000 characters.")
+        path_value = arguments.get("path", ".")
+        if not isinstance(path_value, str) or not path_value.strip():
+            raise ToolFailureError("'path' must be a non-blank string when supplied.")
+        maximum = _optional_positive_integer(
+            arguments, "max_results", maximum=200
+        ) or 50
+        case_sensitive = _boolean_argument(arguments, "case_sensitive", default=True)
+
+        # Resolve first for clear missing-path errors and to distinguish a specifically
+        # requested broken document from an incidental bad file in a directory search.
+        scope = self._workspace.resolve(path_value)
+        direct_file = scope.is_file()
+        supported = {
+            ".pdf", ".docx", ".pptx", ".xlsx", ".odt", ".ods", ".odp",
+            ".epub", ".html", ".htm",
+        }
+        pattern = re.compile(re.escape(query), 0 if case_sensitive else re.IGNORECASE)
+        results: list[str] = []
+        failures: list[str] = []
+        documents_searched = 0
+        bytes_searched = 0
+        extracted_characters = 0
+        truncated = False
+
+        for entry in self._workspace.matching_entries(path_value, recursive=True):
+            if PurePosixPath(entry.relative_path).suffix.lower() not in supported:
+                continue
+            if documents_searched >= 100 or bytes_searched + entry.byte_size > 64_000_000:
+                truncated = True
+                break
+            if entry.byte_size > 32_000_000:
+                message = f"{entry.relative_path}: document exceeds 32000000 bytes"
+                if direct_file:
+                    raise ToolFailureError(message)
+                if len(failures) < 5:
+                    failures.append(message)
+                continue
+            try:
+                data = self._workspace.read_bytes(entry.relative_path, max_bytes=32_000_000)
+                text = extract_document(data, entry.relative_path)
+            except (WorkspaceError, DocumentError) as error:
+                if direct_file:
+                    raise
+                if len(failures) < 5:
+                    failures.append(f"{entry.relative_path}: {error}")
+                continue
+            documents_searched += 1
+            bytes_searched += len(data)
+            remaining = 32_000_000 - extracted_characters
+            if remaining <= 0:
+                truncated = True
+                break
+            if len(text) > remaining:
+                text = text[:remaining]
+                truncated = True
+            extracted_characters += len(text)
+
+            for match in pattern.finditer(text):
+                # Remain useful for minified HTML and unusually long spreadsheet rows.
+                before = max(0, match.start() - 100)
+                after = min(len(text), match.end() + 140)
+                excerpt = " ".join(text[before:after].split())
+                if before:
+                    excerpt = "…" + excerpt
+                if after < len(text):
+                    excerpt += "…"
+                results.append(
+                    f"{entry.relative_path}:character {match.start() + 1}: {excerpt}"
+                )
+                if len(results) >= maximum:
+                    truncated = True
+                    break
+            if len(results) >= maximum or extracted_characters >= 32_000_000:
+                break
+
+        if direct_file and PurePosixPath(path_value).suffix.lower() not in supported:
+            raise ToolFailureError(
+                f"Unsupported document type for {path_value!r}; use search_files for text files."
+            )
+        lines = results or ["No matches found."]
+        if failures:
+            lines.append(
+                f"[skipped {len(failures)} unreadable document(s): "
+                + "; ".join(failures) + "]"
+            )
+        lines.append(
+            f"[searched {documents_searched} documents, {bytes_searched} bytes, "
+            f"{extracted_characters} extracted characters"
+            + ("; results truncated—narrow the path or query" if truncated else "")
+            + "]"
+        )
         return "\n".join(lines)
 
     def _web_search(self, arguments: Mapping[str, Any]) -> str:

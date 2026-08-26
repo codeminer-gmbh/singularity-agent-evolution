@@ -121,5 +121,53 @@ class ReadDocumentToolTests(unittest.TestCase):
                 tools.call("read_document", {"path": "bad.pdf"})
 
 
+class SearchDocumentsToolTests(unittest.TestCase):
+    def test_searches_across_extracted_documents_with_offsets(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "first.docx").write_bytes(package({
+                "word/document.xml": "<document><p><t>Alpha NEEDLE omega</t></p></document>"
+            }))
+            (root / "page.html").write_text("<html><body>another needle here</body></html>")
+            (root / "ignored.txt").write_text("needle")
+            tools = WorkspaceTools(Workspace(root), CommandRunner(root))
+
+            definition = next(item for item in tools.definitions()
+                              if item.name == "search_documents")
+            self.assertEqual(["query"], definition.input_schema["required"])
+            output = tools.call("search_documents", {
+                "query": "needle", "case_sensitive": False,
+            })
+
+            self.assertIn("first.docx:character 7:", output)
+            self.assertIn("page.html:character 9:", output)
+            self.assertNotIn("ignored.txt", output)
+            self.assertIn("[searched 2 documents", output)
+
+    def test_bounds_results_and_skips_bad_documents_in_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "good.html").write_text("hit hit hit")
+            (root / "bad.pdf").write_bytes(b"bad")
+            tools = WorkspaceTools(Workspace(root), CommandRunner(root))
+            output = tools.call("search_documents", {
+                "query": "hit", "max_results": 2,
+            })
+            self.assertEqual(2, output.count("good.html:character"))
+            self.assertIn("skipped 1 unreadable document", output)
+            self.assertIn("results truncated", output)
+
+    def test_direct_bad_or_unsupported_document_has_actionable_error(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "bad.pdf").write_bytes(b"bad")
+            (root / "plain.txt").write_text("needle")
+            tools = WorkspaceTools(Workspace(root), CommandRunner(root))
+            with self.assertRaisesRegex(ToolFailureError, "not a PDF"):
+                tools.call("search_documents", {"query": "x", "path": "bad.pdf"})
+            with self.assertRaisesRegex(ToolFailureError, "Unsupported document type"):
+                tools.call("search_documents", {"query": "x", "path": "plain.txt"})
+
+
 if __name__ == "__main__":
     unittest.main()
