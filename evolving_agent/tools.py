@@ -19,6 +19,7 @@ from evolving_agent.archives import ArchiveError, inspect_archive
 from evolving_agent.code_map import iter_python_paths, python_symbols
 from evolving_agent.commands import CommandRunner
 from evolving_agent.documents import DocumentError, extract_document, page_text
+from evolving_agent.data import DataError, inspect_data
 from evolving_agent.images import ImageError, inspect_raster
 from evolving_agent.patches import PatchError, prepare_unified_diff
 from evolving_agent.web import WebFetchError, download_url, fetch_url, web_search
@@ -37,6 +38,7 @@ _MAX_COMMAND_STDIN_CHARACTERS = 250_000
 _MAX_COMMAND_ENVIRONMENT_VARIABLES = 100
 _MAX_COMMAND_ENVIRONMENT_CHARACTERS = 64_000
 _MAX_IMAGE_BYTES = 10_000_000
+_MAX_DATA_BYTES = 32_000_000
 _MAX_DIFF_CHARACTERS = 12_000
 
 
@@ -183,6 +185,48 @@ class WorkspaceTools:
                     "type": "object",
                     "properties": {
                         "path": {"type": "string", "description": "Image path relative to the workspace."}
+                    },
+                    "required": ["path"],
+                },
+            ),
+            ToolDefinition(
+                name="inspect_data",
+                description=(
+                    "Inspect CSV, TSV, JSON, JSONL, or SQLite data without executing it. "
+                    "Returns format/schema summaries and a paginated row preview. Format is "
+                    "normally inferred; for SQLite, omit table first to list tables."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Dataset path relative to the workspace.",
+                        },
+                        "format": {
+                            "type": "string",
+                            "enum": ["auto", "csv", "tsv", "json", "jsonl", "sqlite"],
+                            "description": "Format override; defaults to auto detection.",
+                            "default": "auto",
+                        },
+                        "table": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "SQLite table/view to preview; omit to list available tables.",
+                        },
+                        "start_row": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "First 1-based data row or record; defaults to 1.",
+                            "default": 1,
+                        },
+                        "max_rows": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100,
+                            "description": "Preview rows to return; defaults to 20.",
+                            "default": 20,
+                        },
                     },
                     "required": ["path"],
                 },
@@ -633,6 +677,7 @@ class WorkspaceTools:
             "list_files": self._list_files,
             "code_map": self._code_map,
             "inspect_image": self._inspect_image,
+            "inspect_data": self._inspect_data,
             "search_files": self._search_files,
             "workspace_diff": self._workspace_diff,
             "web_search": self._web_search,
@@ -663,6 +708,7 @@ class WorkspaceTools:
             ArchiveError,
             PatchError,
             ImageError,
+            DataError,
         ) as refused:
             raise ToolFailureError(str(refused)) from refused
 
@@ -678,6 +724,27 @@ class WorkspaceTools:
             f"Workspace image {path!r}: {info.width}x{info.height}{animation} "
             f"{info.mime_type} ({len(data)} bytes).",
         )
+
+    def _inspect_data(self, arguments: Mapping[str, Any]) -> str:
+        """Safely profile and preview a common structured dataset."""
+        path = _text_argument(arguments, "path")
+        format_name = _optional_text_argument(arguments, "format") or "auto"
+        table = _optional_text_argument(arguments, "table")
+        start = _optional_positive_integer(arguments, "start_row") or 1
+        maximum = _optional_positive_integer(arguments, "max_rows", maximum=100) or 20
+        data = self._workspace.read_bytes(path, max_bytes=_MAX_DATA_BYTES)
+        result = inspect_data(
+            data,
+            path,
+            format_name=format_name,
+            table=table,
+            start_row=start,
+            max_rows=maximum,
+        )
+        # Pathological wide rows remain bounded even when each individual value is bounded.
+        if len(result) > 120_000:
+            return result[:120_000] + "\n[output truncated; request fewer rows or inspect columns separately]"
+        return result
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
         """Return a filterable, explicitly paginated workspace listing."""
