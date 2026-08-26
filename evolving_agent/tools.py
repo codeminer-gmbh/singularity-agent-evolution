@@ -206,9 +206,9 @@ class WorkspaceTools:
             ToolDefinition(
                 name="inspect_data",
                 description=(
-                    "Inspect CSV, TSV, JSON, JSONL, or SQLite data without executing it. "
+                    "Inspect CSV, TSV, JSON, JSONL, SQLite, or XLSX data without executing it. "
                     "Returns format/schema summaries and a paginated row preview. Format is "
-                    "normally inferred; for SQLite, omit table first to list tables."
+                    "normally inferred; omit table/sheet first to list SQLite/XLSX contents."
                 ),
                 input_schema={
                     "type": "object",
@@ -219,7 +219,7 @@ class WorkspaceTools:
                         },
                         "format": {
                             "type": "string",
-                            "enum": ["auto", "csv", "tsv", "json", "jsonl", "sqlite"],
+                            "enum": ["auto", "csv", "tsv", "json", "jsonl", "sqlite", "xlsx"],
                             "description": "Format override; defaults to auto detection.",
                             "default": "auto",
                         },
@@ -227,6 +227,11 @@ class WorkspaceTools:
                             "type": "string",
                             "minLength": 1,
                             "description": "SQLite table/view to preview; omit to list available tables.",
+                        },
+                        "sheet": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "XLSX worksheet to preview; omit to list available sheets.",
                         },
                         "start_row": {
                             "type": "integer",
@@ -809,6 +814,7 @@ class WorkspaceTools:
         path = _text_argument(arguments, "path")
         format_name = _optional_text_argument(arguments, "format") or "auto"
         table = _optional_text_argument(arguments, "table")
+        sheet = _optional_text_argument(arguments, "sheet")
         start = _optional_positive_integer(arguments, "start_row") or 1
         maximum = _optional_positive_integer(arguments, "max_rows", maximum=100) or 20
         data = self._workspace.read_bytes(path, max_bytes=_MAX_DATA_BYTES)
@@ -817,6 +823,7 @@ class WorkspaceTools:
             path,
             format_name=format_name,
             table=table,
+            sheet=sheet,
             start_row=start,
             max_rows=maximum,
         )

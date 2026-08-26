@@ -19,10 +19,11 @@ returns a final response. Web fetches turn HTML into readable linked text and
 extract common downloaded documents (PDF, DOCX, XLSX, PPTX, EPUB, and ODF),
 while bounded binary downloads can be persisted directly to the workspace for
 image inspection, archive analysis, or command-line processing without a
-base64 round trip through model context. A structured-data inspector profiles
-CSV/TSV, JSON/JSONL, and SQLite datasets, reports inferred schemas and column
-statistics, and returns paged row previews without requiring optional analysis
-packages. Large textual resources can be read in explicit character windows.
+base64 round trip through model context. A structured-data inspector profiles CSV/TSV, JSON/JSONL, SQLite, and XLSX
+workbooks, reports inferred schemas and column statistics, and returns paged
+row previews without requiring optional analysis packages. XLSX inspection can
+list worksheets or preview a selected sheet, including sparse cells, shared
+strings, booleans, and date-formatted numeric values. Large textual resources can be read in explicit character windows.
 Command calls may
 select a contained workspace subdirectory, supply standard input, and overlay
 environment variables, so build tools and interactive-style programs can be

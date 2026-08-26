@@ -1,5 +1,7 @@
+import io
 import json
 import sqlite3
+import zipfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -49,6 +51,39 @@ class DataInspectionTests(unittest.TestCase):
         self.assertIn("1 | first", preview)
         self.assertIn("start_row=2", preview)
 
+    def test_xlsx_lists_sheets_and_profiles_sparse_rows(self):
+        package = io.BytesIO()
+        files = {
+            "xl/workbook.xml": b'''<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sales &amp; Returns" sheetId="1" r:id="rId1"/></sheets></workbook>''',
+            "xl/_rels/workbook.xml.rels": b'''<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>''',
+            "xl/sharedStrings.xml": b'''<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>name</t></si><si><t>score</t></si><si><r><t>A</t></r><r><t>da</t></r></si><si><t>date</t></si></sst>''',
+            "xl/styles.xml": b'''<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="14" applyNumberFormat="1"/></cellXfs></styleSheet>''',
+            "xl/worksheets/sheet1.xml": b'''<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1" t="s"><v>1</v></c><c r="D1" t="s"><v>3</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="C2"><v>10</v></c><c r="D2" s="1"><v>45292</v></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>Bob</t></is></c><c r="B3" t="b"><v>1</v></c><c r="C3"><v>2.5</v></c></row></sheetData></worksheet>''',
+        }
+        with zipfile.ZipFile(package, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, content in files.items():
+                archive.writestr(name, content)
+        data = package.getvalue()
+
+        listing = inspect_data(data, "book.xlsx")
+        preview = inspect_data(data, "book.xlsx", sheet="Sales & Returns")
+
+        self.assertIn("Worksheets: 1", listing)
+        self.assertIn("Sales & Returns", listing)
+        self.assertIn("rows: 2; columns: 4", preview)
+        self.assertIn("name | column_2 | score | date", preview)
+        self.assertIn("Bob | True | 2.5 | NULL", preview)
+        self.assertIn("2024-01-01", preview)
+        self.assertIn("inferred date 1", preview)
+        self.assertIn("score: non-null 2", preview)
+
+    def test_xlsx_rejects_missing_sheet_and_oversized_member(self):
+        package = io.BytesIO()
+        with zipfile.ZipFile(package, "w") as archive:
+            archive.writestr("xl/workbook.xml", b"x" * 8_000_001)
+        with self.assertRaisesRegex(DataError, "too large"):
+            inspect_data(package.getvalue(), "bad.xlsx")
+
     def test_format_and_bounds_fail_actionably(self):
         with self.assertRaisesRegex(DataError, "infer"):
             inspect_data(b"a,b\n1,2", "unknown.dat")
@@ -68,6 +103,8 @@ class PublishedDataToolTests(unittest.TestCase):
             published = {tool.name: tool for tool in client.list_tools()}
             self.assertIn("inspect_data", published)
             self.assertEqual(published["inspect_data"].input_schema["required"], ["path"])
+            self.assertIn("xlsx", published["inspect_data"].input_schema["properties"]["format"]["enum"])
+            self.assertIn("sheet", published["inspect_data"].input_schema["properties"])
             outcome = client.call("inspect_data", {"path": "data.json", "max_rows": 1})
 
             self.assertFalse(outcome.is_error)
