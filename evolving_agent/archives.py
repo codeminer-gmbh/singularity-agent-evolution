@@ -19,6 +19,7 @@ from dataclasses import dataclass
 _MAX_MEMBERS = 10_000
 _MAX_TOTAL_DECLARED = 512_000_000
 _MAX_MEMBER_BYTES = 8_000_000
+_MAX_EXTRACTED_MEMBER_BYTES = 32_000_000
 _MAX_NAME_CHARACTERS = 2_000
 _MAX_TAR_STREAM_BYTES = 64_000_000
 
@@ -33,6 +34,116 @@ class _Entry:
     size: int
     kind: str
     compressed_size: int | None = None
+
+
+def read_archive_member(
+    data: bytes,
+    filename: str,
+    member: str,
+    *,
+    max_bytes: int = _MAX_EXTRACTED_MEMBER_BYTES,
+) -> bytes:
+    """Return one exact regular member as bytes after bounded validation.
+
+    Unlike :func:`inspect_archive`, this deliberately accepts binary content.
+    It is intended for adapters that write a selected artifact back through the
+    workspace's containment and atomic-write layer. Member paths are treated
+    only as opaque archive keys: they are never used as filesystem paths and
+    archive links are never followed.
+    """
+    if not isinstance(member, str) or not member:
+        raise ArchiveError("Archive member must be a non-empty string.")
+    if (
+        not isinstance(max_bytes, int)
+        or isinstance(max_bytes, bool)
+        or max_bytes <= 0
+        or max_bytes > _MAX_EXTRACTED_MEMBER_BYTES
+    ):
+        raise ArchiveError(
+            f"Archive member read limit must be between 1 and {_MAX_EXTRACTED_MEMBER_BYTES} bytes."
+        )
+    try:
+        if zipfile.is_zipfile(io.BytesIO(data)):
+            return _read_zip_member(data, member, max_bytes)
+        tar_data = _bounded_tar_data(data)
+        if _is_tar(tar_data):
+            return _read_tar_member(tar_data, member, max_bytes)
+        raise ArchiveError(
+            f"{filename!r} is not a supported ZIP or TAR archive "
+            "(compressed TAR variants such as .tar.gz are supported)."
+        )
+    except ArchiveError:
+        raise
+    except (OSError, EOFError, ValueError, tarfile.TarError, zipfile.BadZipFile) as malformed:
+        raise ArchiveError(f"{filename!r} is a malformed archive: {malformed}") from malformed
+
+
+def _read_zip_member(data: bytes, requested: str, maximum: int) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        infos = archive.infolist()
+        _validate_count(infos)
+        _validate_metadata([
+            _Entry(
+                item.filename,
+                item.file_size,
+                "directory" if item.is_dir() else "file",
+                item.compress_size,
+            )
+            for item in infos
+        ])
+        matches = [item for item in infos if item.filename == requested]
+        if len(matches) != 1:
+            raise ArchiveError(_match_error(requested, len(matches)))
+        info = matches[0]
+        if info.is_dir():
+            raise ArchiveError(f"Archive member {requested!r} is a directory, not a file.")
+        if info.flag_bits & 1:
+            raise ArchiveError(f"Archive member {requested!r} is encrypted and cannot be read.")
+        _validate_payload_limit(requested, info.file_size, maximum)
+        try:
+            with archive.open(info) as source:
+                payload = source.read(maximum + 1)
+        except (RuntimeError, NotImplementedError) as unreadable:
+            raise ArchiveError(f"Archive member {requested!r} cannot be read: {unreadable}") from unreadable
+        if len(payload) > maximum:
+            raise ArchiveError(
+                f"Archive member {requested!r} expands beyond the {maximum}-byte extraction limit."
+            )
+        return payload
+
+
+def _read_tar_member(data: bytes, requested: str, maximum: int) -> bytes:
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+        infos = archive.getmembers()
+        _validate_count(infos)
+        _validate_metadata([_Entry(item.name, item.size, _tar_kind(item)) for item in infos])
+        matches = [item for item in infos if item.name == requested]
+        if len(matches) != 1:
+            raise ArchiveError(_match_error(requested, len(matches)))
+        info = matches[0]
+        if not info.isfile():
+            raise ArchiveError(
+                f"Archive member {requested!r} is {_tar_kind(info)}, not a regular file; links are never followed."
+            )
+        _validate_payload_limit(requested, info.size, maximum)
+        source = archive.extractfile(info)
+        if source is None:
+            raise ArchiveError(f"Archive member {requested!r} could not be opened.")
+        with source:
+            payload = source.read(maximum + 1)
+        if len(payload) > maximum:
+            raise ArchiveError(
+                f"Archive member {requested!r} expands beyond the {maximum}-byte extraction limit."
+            )
+        return payload
+
+
+def _validate_payload_limit(name: str, size: int, maximum: int) -> None:
+    if size > maximum:
+        raise ArchiveError(
+            f"Archive member {name!r} is too large to extract "
+            f"({size} bytes; limit {maximum})."
+        )
 
 
 def inspect_archive(
