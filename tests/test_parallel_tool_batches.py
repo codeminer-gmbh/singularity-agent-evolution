@@ -90,7 +90,7 @@ class ParallelToolBatchTests(unittest.TestCase):
             ]],
         )
 
-    def test_mixed_batch_remains_strictly_serial(self):
+    def test_single_reads_around_mutation_remain_strictly_serial(self):
         tools = RecordingTools()
         calls = (
             ToolCall("one", "read_file", "{}"),
@@ -103,6 +103,39 @@ class ParallelToolBatchTests(unittest.TestCase):
         self.assertEqual(outputs, ["read_file", "write_file", "read_file"])
         self.assertEqual(tools.entered, ["read_file", "write_file", "read_file"])
         self.assertEqual(tools.maximum_active, 1)
+
+    def test_read_phases_overlap_without_crossing_mutation_fence(self):
+        tools = RecordingTools()
+        calls = (
+            ToolCall("one", "code_map", "{}"),
+            ToolCall("two", "inspect_data", "{}"),
+            ToolCall("three", "write_file", "{}"),
+            ToolCall("four", "workspace_diff", "{}"),
+            ToolCall("five", "search_files", "{}"),
+        )
+
+        outputs = self.session(tools)._tool_outputs(calls)
+
+        self.assertEqual(
+            outputs,
+            ["code_map", "inspect_data", "write_file", "workspace_diff", "search_files"],
+        )
+        # The write is entered only after the first executor has joined, and
+        # the second executor is not created until the write returns.
+        self.assertEqual(tools.entered[2], "write_file")
+        self.assertEqual(tools.maximum_active, 2)
+
+    def test_call_cap_does_not_serialize_valid_read_prefix(self):
+        tools = RecordingTools()
+        calls = tuple(
+            ToolCall(str(index), "read_file", "{}") for index in range(25)
+        )
+
+        outputs = self.session(tools)._tool_outputs(calls)
+
+        self.assertEqual(len(tools.entered), 24)
+        self.assertGreater(tools.maximum_active, 1)
+        self.assertIn("more than 24 calls", outputs[-1])
 
 
 class ConcurrentServer:

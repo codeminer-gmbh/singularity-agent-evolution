@@ -41,7 +41,19 @@ history; reporting the refusal lets the model regroup on the next exchange.
 """
 _MAX_PARALLEL_READS = 8
 _READ_ONLY_TOOLS = frozenset(
-    {"list_files", "inspect_image", "search_files", "web_search", "fetch_url", "read_file", "read_document", "inspect_archive"}
+    {
+        "list_files",
+        "code_map",
+        "inspect_image",
+        "inspect_data",
+        "search_files",
+        "workspace_diff",
+        "web_search",
+        "fetch_url",
+        "read_file",
+        "read_document",
+        "inspect_archive",
+    }
 )
 """Tools whose calls may safely overlap when a provider requests a batch.
 
@@ -165,29 +177,63 @@ class ToolAgentSession:
         return SessionOutcome(False, "", steps, reason, tuple(_recent(conversation)))
 
     def _tool_outputs(self, calls: Sequence[ToolCall]) -> list[ToolObservation]:
-        """Execute a provider batch, overlapping only independent observations.
+        """Execute a provider batch in ordered, dependency-safe phases.
 
-        Responses commonly emits several reads in one turn.  Running those
+        Responses commonly emits several reads in one turn. Running those
         serially needlessly adds filesystem, network, and MCP round-trip
-        latency.  Mutation and command batches remain serial because provider
-        order is semantically observable there.  A mixed batch is serial too:
-        a read on either side of a write may be intentionally ordered.
+        latency. Every maximal run of read-only calls can overlap, even when
+        the overall response also contains writes or commands. Such calls are
+        fenced on both sides by those ordered operations, so a read before a
+        write still finishes before it and a read after it still sees the
+        mutation. This extracts safe concurrency from realistic mixed plans
+        without weakening provider-order semantics.
+
+        Calls over the per-exchange cap are refused in their original slots.
+        They do not unnecessarily disable concurrency for the valid prefix.
         """
         indexed = list(enumerate(calls, start=1))
-        runnable = indexed[:_MAX_TOOL_CALLS_PER_EXCHANGE]
-        if len(runnable) > 1 and all(
-            call.name in _READ_ONLY_TOOLS for _, call in runnable
-        ) and len(runnable) == len(indexed):
-            workers = min(_MAX_PARALLEL_READS, len(runnable))
-            with ThreadPoolExecutor(
-                max_workers=workers, thread_name_prefix="agent-read"
-            ) as executor:
-                futures = [
-                    executor.submit(self._tool_output, call, position)
-                    for position, call in runnable
-                ]
-                return [future.result() for future in futures]
-        return [self._tool_output(call, position) for position, call in indexed]
+        outputs: list[ToolObservation] = []
+        position = 0
+        while position < len(indexed):
+            call_position, call = indexed[position]
+            if (
+                call_position <= _MAX_TOOL_CALLS_PER_EXCHANGE
+                and call.name in _READ_ONLY_TOOLS
+            ):
+                end = position + 1
+                while end < len(indexed):
+                    next_position, next_call = indexed[end]
+                    if (
+                        next_position > _MAX_TOOL_CALLS_PER_EXCHANGE
+                        or next_call.name not in _READ_ONLY_TOOLS
+                    ):
+                        break
+                    end += 1
+                outputs.extend(self._parallel_read_outputs(indexed[position:end]))
+                position = end
+                continue
+            outputs.append(self._tool_output(call, call_position))
+            position += 1
+        return outputs
+
+    def _parallel_read_outputs(
+        self, indexed: Sequence[tuple[int, ToolCall]],
+    ) -> list[ToolObservation]:
+        """Run one read phase and return observations in provider order."""
+        if len(indexed) == 1:
+            position, call = indexed[0]
+            return [self._tool_output(call, position)]
+        workers = min(_MAX_PARALLEL_READS, len(indexed))
+        # Explicit futures preserve the distinct provider position while the
+        # result comprehension restores deterministic provider order.
+        with ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="agent-read"
+        ) as executor:
+            futures = [
+                executor.submit(self._tool_output, call, position)
+                for position, call in indexed
+            ]
+            return [future.result() for future in futures]
 
     def _tool_output(self, call: ToolCall, position: int) -> ToolObservation:
         """Execute one call, turning every refusal into model-visible text."""
