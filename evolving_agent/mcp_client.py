@@ -12,6 +12,8 @@ in error, carrying the sentence the server wrote, which is exactly what the
 model needs in order to try something else.
 """
 
+import base64
+import binascii
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -39,11 +41,20 @@ class ToolDescription:
 
 
 @dataclass(frozen=True)
+class ToolImage:
+    """A validated image content block from MCP."""
+
+    data: bytes
+    mime_type: str
+
+
+@dataclass(frozen=True)
 class ToolOutcome:
     """What one tool call produced, and whether the tool refused the work."""
 
     text: str
     is_error: bool
+    images: tuple[ToolImage, ...] = ()
 
 
 class McpClient:
@@ -151,6 +162,7 @@ class McpClient:
         if not isinstance(error_flag, bool):
             raise McpError("The tool server gave a non-boolean tool error flag.")
         text_parts: list[str] = []
+        images: list[ToolImage] = []
         for position, part in enumerate(parts, start=1):
             if not isinstance(part, Mapping):
                 raise McpError(f"Tool content item {position} is not an object.")
@@ -165,7 +177,23 @@ class McpClient:
                 if not isinstance(text, str):
                     raise McpError(f"Tool text content item {position} has no text.")
                 text_parts.append(text)
-        return ToolOutcome(text="\n".join(text_parts), is_error=error_flag)
+            elif kind == "image":
+                encoded = part.get("data")
+                mime = part.get("mimeType")
+                if not isinstance(encoded, str) or not isinstance(mime, str):
+                    raise McpError(f"Tool image content item {position} is malformed.")
+                if mime not in {"image/png", "image/jpeg", "image/gif", "image/webp"}:
+                    raise McpError(f"Tool image content item {position} has an unsupported MIME type.")
+                try:
+                    data = base64.b64decode(encoded, validate=True)
+                except (ValueError, binascii.Error) as invalid:
+                    raise McpError(f"Tool image content item {position} is not valid base64.") from invalid
+                if not data or len(data) > 10_000_000:
+                    raise McpError(f"Tool image content item {position} has an invalid size.")
+                images.append(ToolImage(data, mime))
+        if error_flag and images:
+            raise McpError("A failed tool result cannot attach image content.")
+        return ToolOutcome(text="\n".join(text_parts), is_error=error_flag, images=tuple(images))
 
     def _request(self, method: str, params: Mapping[str, Any]) -> Mapping[str, Any]:
         """Send one request and return the result it was answered with.

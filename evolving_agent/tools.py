@@ -27,6 +27,16 @@ _MAX_BATCH_EDITS = 50
 _MAX_COMMAND_STDIN_CHARACTERS = 250_000
 _MAX_COMMAND_ENVIRONMENT_VARIABLES = 100
 _MAX_COMMAND_ENVIRONMENT_CHARACTERS = 64_000
+_MAX_IMAGE_BYTES = 10_000_000
+
+
+@dataclass(frozen=True)
+class ImageResult:
+    """A visual observation returned by a tool, before MCP serialization."""
+
+    data: bytes
+    mime_type: str
+    description: str
 
 
 class ToolFailureError(Exception):
@@ -40,6 +50,19 @@ class ToolDefinition:
     name: str
     description: str
     input_schema: dict[str, Any]
+
+
+def _image_mime(data: bytes) -> str | None:
+    """Identify model-supported raster formats from signatures, not suffixes."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 class WorkspaceTools:
@@ -66,6 +89,21 @@ class WorkspaceTools:
                     "Takes no arguments."
                 ),
                 input_schema={"type": "object", "properties": {}, "required": []},
+            ),
+            ToolDefinition(
+                name="inspect_image",
+                description=(
+                    "Show a PNG, JPEG, GIF, or WebP workspace image to the model. "
+                    "Use this to visually inspect screenshots, plots, diagrams, and photos; "
+                    "binary images cannot be understood with read_file."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Image path relative to the workspace."}
+                    },
+                    "required": ["path"],
+                },
             ),
             ToolDefinition(
                 name="search_files",
@@ -428,7 +466,7 @@ class WorkspaceTools:
             ),
         )
 
-    def call(self, name: str, arguments: Mapping[str, Any]) -> str:
+    def call(self, name: str, arguments: Mapping[str, Any]) -> str | ImageResult:
         """Perform one published tool call and return what it produced.
 
         Args:
@@ -445,6 +483,7 @@ class WorkspaceTools:
         """
         handlers = {
             "list_files": self._list_files,
+            "inspect_image": self._inspect_image,
             "search_files": self._search_files,
             "web_search": self._web_search,
             "fetch_url": self._fetch_url,
@@ -468,6 +507,17 @@ class WorkspaceTools:
             return handler(arguments)
         except (WorkspaceError, WebFetchError, DocumentError, ArchiveError, PatchError) as refused:
             raise ToolFailureError(str(refused)) from refused
+
+    def _inspect_image(self, arguments: Mapping[str, Any]) -> ImageResult:
+        """Return a bounded, signature-checked image as multimodal content."""
+        path = _required_string(arguments, "path")
+        data = self._workspace.read_bytes(path, max_bytes=_MAX_IMAGE_BYTES)
+        mime = _image_mime(data)
+        if mime is None:
+            raise ToolFailureError(
+                "The file is not a supported PNG, JPEG, GIF, or WebP image."
+            )
+        return ImageResult(data, mime, f"Workspace image {path!r} ({len(data)} bytes).")
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
         """Return the workspace's files, one per line, with their sizes."""

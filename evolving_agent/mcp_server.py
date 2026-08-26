@@ -19,6 +19,7 @@ attach any MCP client to a directory::
     python -m evolving_agent.mcp_server /path/to/workspace
 """
 
+import base64
 import json
 import math
 import os
@@ -28,7 +29,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from evolving_agent.commands import Budget, CommandRunner
-from evolving_agent.tools import ToolDefinition, ToolFailureError, WorkspaceTools
+from evolving_agent.tools import ImageResult, ToolDefinition, ToolFailureError, WorkspaceTools
 from evolving_agent.workspace import Workspace
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -209,10 +210,22 @@ class WorkspaceMcpServer:
             raise _InvalidParamsError("Tool arguments must be an object when supplied.")
         arguments = supplied
         try:
-            text = self._tools.call(name, arguments)
+            result = self._tools.call(name, arguments)
         except ToolFailureError as refused:
             return _content(str(refused), is_error=True)
-        return _content(text, is_error=False)
+        if isinstance(result, ImageResult):
+            return {
+                "content": [
+                    {"type": "text", "text": result.description},
+                    {
+                        "type": "image",
+                        "data": base64.b64encode(result.data).decode("ascii"),
+                        "mimeType": result.mime_type,
+                    },
+                ],
+                "isError": False,
+            }
+        return _content(result, is_error=False)
 
 
 class _MethodNotFoundError(Exception):
