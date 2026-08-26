@@ -23,6 +23,7 @@ from evolving_agent.documents import (
     extract_document,
     extract_pdf_page_layout,
     page_text,
+    search_document_text,
 )
 from evolving_agent.data import DataError, inspect_data
 from evolving_agent.data_query import query_data
@@ -30,6 +31,7 @@ from evolving_agent.document_images import DocumentImageError, extract_document_
 from evolving_agent.images import ImageError, inspect_raster, render_raster_view
 from evolving_agent.notebooks import NotebookError, extract_notebook, extract_notebook_image
 from evolving_agent.patches import PatchError, prepare_unified_diff
+from evolving_agent.pdf import extract_pdf
 from evolving_agent.pdf_images import PdfImageError, extract_pdf_image
 from evolving_agent.web import WebFetchError, download_url, fetch_url, web_search
 from evolving_agent.workspace import (
@@ -594,6 +596,27 @@ class WorkspaceTools:
                 },
             ),
             ToolDefinition(
+                name="search_document",
+                description=(
+                    "Search all extracted text of one PDF, Office/OpenDocument file, EPUB, "
+                    "or HTML document without paging through it. Returns literal match excerpts "
+                    "with extracted character and line coordinates plus page/slide/sheet markers "
+                    "when available. Results are pageable with start_match."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Document path relative to the workspace root."},
+                        "query": {"type": "string", "minLength": 1, "maxLength": 2000, "description": "Literal text to find."},
+                        "case_sensitive": {"type": "boolean", "default": False, "description": "Whether letter case must match; defaults to false."},
+                        "start_match": {"type": "integer", "minimum": 1, "default": 1, "description": "First 1-based match to return."},
+                        "max_results": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20, "description": "Maximum matches to return."},
+                        "context_characters": {"type": "integer", "minimum": 0, "maximum": 500, "default": 180, "description": "Characters of context on each side of a match."},
+                    },
+                    "required": ["path", "query"],
+                },
+            ),
+            ToolDefinition(
                 name="inspect_notebook",
                 description=(
                     "Read a Jupyter .ipynb notebook as ordered markdown/code cells and execution "
@@ -871,6 +894,7 @@ class WorkspaceTools:
             "download_url": self._download_url,
             "read_file": self._read_file,
             "read_document": self._read_document,
+            "search_document": self._search_document,
             "inspect_notebook": self._inspect_notebook,
             "inspect_notebook_image": self._inspect_notebook_image,
             "inspect_archive": self._inspect_archive,
@@ -1329,6 +1353,38 @@ class WorkspaceTools:
             extract_document(data, path),
             start_character=start,
             max_characters=maximum,
+        )
+
+    def _search_document(self, arguments: Mapping[str, Any]) -> str:
+        """Search a document's complete extracted text and return bounded excerpts."""
+        path = _text_argument(arguments, "path")
+        query = _text_argument(arguments, "query")
+        if len(query) > 2_000:
+            raise ToolFailureError("'query' must be at most 2000 characters.")
+        case_sensitive = _boolean_argument(arguments, "case_sensitive", default=False)
+        start = _optional_positive_integer(arguments, "start_match") or 1
+        maximum = _optional_positive_integer(
+            arguments, "max_results", maximum=50
+        ) or 20
+        if "context_characters" in arguments:
+            context = _required_nonnegative_integer(arguments, "context_characters")
+            if context > 500:
+                raise ToolFailureError("'context_characters' must be no greater than 500.")
+        else:
+            context = 180
+        data = self._workspace.read_bytes(path, max_bytes=32_000_000)
+        text = (
+            extract_pdf(data, path, include_page_markers=True)
+            if path.lower().endswith(".pdf")
+            else extract_document(data, path)
+        )
+        return search_document_text(
+            text,
+            query,
+            case_sensitive=case_sensitive,
+            start_match=start,
+            max_results=maximum,
+            context_characters=context,
         )
 
     def _inspect_notebook(self, arguments: Mapping[str, Any]) -> str:

@@ -8,6 +8,7 @@ before decompression to make this safe for untrusted probe workspaces.
 
 from __future__ import annotations
 
+import bisect
 import io
 import posixpath
 import re
@@ -80,6 +81,72 @@ def page_text(text: str, *, start_character: int, max_characters: int) -> str:
     if end < total:
         header += f" [more: call again with start_character={end + 1}]"
     return f"{header}\n{body}"
+
+
+def search_document_text(
+    text: str,
+    query: str,
+    *,
+    case_sensitive: bool = False,
+    start_match: int = 1,
+    max_results: int = 20,
+    context_characters: int = 180,
+) -> str:
+    """Find literal text and return bounded, navigable excerpts.
+
+    Literal search cannot trigger pathological regular-expression backtracking over
+    a multi-million-character PDF. Match coordinates refer to the same extracted
+    stream returned by :func:`page_text`, allowing an exact follow-up read window.
+    Preceding page, slide, and sheet markers are included when available.
+    """
+    if not query:
+        raise DocumentError("query must not be empty.")
+    if len(query) > 2_000:
+        raise DocumentError("query is too long (maximum 2000 characters).")
+    if start_match < 1 or max_results < 1 or context_characters < 0:
+        raise DocumentError("Search pagination and context values are out of range.")
+
+    pattern = re.compile(re.escape(query), 0 if case_sensitive else re.IGNORECASE)
+    selected: list[re.Match[str]] = []
+    total = 0
+    first = start_match - 1
+    last = first + max_results
+    for match in pattern.finditer(text):
+        if first <= total < last:
+            selected.append(match)
+        total += 1
+
+    if total and start_match > total:
+        raise DocumentError(
+            f"start_match {start_match} is beyond the search results ({total} matches)."
+        )
+    if not total:
+        sensitivity = "case-sensitive" if case_sensitive else "case-insensitive"
+        return f"[0 matches for {query!r}; {sensitivity}; {len(text)} extracted characters]"
+
+    newline_offsets = [index for index, char in enumerate(text) if char == "\n"]
+    markers = list(re.finditer(r"(?m)^\[[^\n]{1,160}\]$", text))
+    marker_starts = [marker.start() for marker in markers]
+    shown_end = start_match + len(selected) - 1
+    header = f"[matches {start_match}-{shown_end} of {total} for {query!r}]"
+    if shown_end < total:
+        header += f" [more: call again with start_match={shown_end + 1}]"
+    output = [header]
+    for ordinal, match in enumerate(selected, start=start_match):
+        begin = max(0, match.start() - context_characters)
+        end = min(len(text), match.end() + context_characters)
+        snippet = (
+            text[begin:match.start()] + "<<<" + text[match.start():match.end()] + ">>>"
+            + text[match.end():end]
+        )
+        snippet = ("…" if begin else "") + snippet + ("…" if end < len(text) else "")
+        line = bisect.bisect_left(newline_offsets, match.start()) + 1
+        marker_index = bisect.bisect_right(marker_starts, match.start()) - 1
+        location = f"match {ordinal}: characters {match.start() + 1}-{match.end()}, line {line}"
+        if marker_index >= 0:
+            location += f", {markers[marker_index].group(0)}"
+        output.extend((f"\n[{location}]", snippet))
+    return "\n".join(output)
 
 
 def _read_zip(data: bytes) -> dict[str, bytes]:

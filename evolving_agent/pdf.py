@@ -25,8 +25,13 @@ class PdfError(Exception):
     """The PDF is malformed, encrypted, unsupported, or exceeds safety bounds."""
 
 
-def extract_pdf(data: bytes, filename: str = "document.pdf") -> str:
-    """Return text in page order from a bounded, non-encrypted PDF."""
+def extract_pdf(
+    data: bytes, filename: str = "document.pdf", *, include_page_markers: bool = False
+) -> str:
+    """Return text in page order from a bounded, non-encrypted PDF.
+
+    ``include_page_markers`` supports search while the default preserves plain text.
+    """
     if not data.lstrip().startswith(b"%PDF-"):
         raise PdfError(f"{filename!r} is not a PDF file.")
     if re.search(rb"/Encrypt\b", data):
@@ -103,7 +108,13 @@ def extract_pdf(data: bytes, filename: str = "document.pdf") -> str:
         raise PdfError(
             "No extractable text was found. The PDF may be scanned/image-only or use an unsupported encoding."
         )
-    result = _clean("\n\n".join(pages))
+    if include_page_markers:
+        # Search callers can report page identity and switch to the layout view.
+        result = _clean("\n\n".join(
+            f"[PDF page {number}]\n{text}" for number, text in enumerate(pages, start=1)
+        ))
+    else:
+        result = _clean("\n\n".join(pages))
     if len(result) > _MAX_TEXT_CHARACTERS:
         raise PdfError("Extracted PDF text exceeds the safety limit.")
     return result

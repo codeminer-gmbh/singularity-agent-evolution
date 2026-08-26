@@ -7,7 +7,12 @@ import zipfile
 from pathlib import Path
 
 from evolving_agent.commands import CommandRunner
-from evolving_agent.documents import DocumentError, extract_document, page_text
+from evolving_agent.documents import (
+    DocumentError,
+    extract_document,
+    page_text,
+    search_document_text,
+)
 from evolving_agent.tools import ToolFailureError, WorkspaceTools
 from evolving_agent.workspace import Workspace
 
@@ -88,6 +93,25 @@ class DocumentExtractionTests(unittest.TestCase):
         with self.assertRaisesRegex(DocumentError, "valid document ZIP"):
             extract_document(b"not a zip", "notes.docx")
 
+    def test_search_returns_paginated_coordinates_context_and_markers(self) -> None:
+        text = "[Slide 1]\nAlpha needle one\n\n[Slide 2]\nBeta NEEDLE two needle"
+        output = search_document_text(
+            text, "needle", start_match=2, max_results=1, context_characters=8
+        )
+        self.assertIn("matches 2-2 of 3", output)
+        self.assertIn("start_match=3", output)
+        self.assertIn("[Slide 2]", output)
+        self.assertIn("<<<NEEDLE>>>", output)
+        begin = text.index("NEEDLE") + 1
+        self.assertIn(f"characters {begin}-{begin + 5}", output)
+
+    def test_search_is_literal_case_aware_and_handles_no_matches(self) -> None:
+        text = "a.b A?B a.b"
+        self.assertIn("of 2", search_document_text(text, "a.b"))
+        self.assertIn("0 matches", search_document_text(text, "A.B", case_sensitive=True))
+        with self.assertRaisesRegex(DocumentError, "beyond"):
+            search_document_text(text, "a.b", start_match=3)
+
     def test_page_metadata_supports_followup_reads(self) -> None:
         self.assertEqual("[characters 3-5 of 6] [more: call again with start_character=6]\ncde",
                          page_text("abcdef", start_character=3, max_characters=3))
@@ -111,6 +135,33 @@ class ReadDocumentToolTests(unittest.TestCase):
             })
             self.assertIn("[characters 2-101 of 110]", output)
             self.assertTrue(output.endswith(content[1:101]))
+
+    def test_search_tool_finds_late_matches_without_document_paging(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            content = "early " + ("filler " * 2000) + "Unique Finding here"
+            (root / "sample.docx").write_bytes(package({
+                "word/document.xml": f'<document><p><t>{content}</t></p></document>'
+            }))
+            tools = WorkspaceTools(Workspace(root), CommandRunner(root))
+            definition = next(item for item in tools.definitions() if item.name == "search_document")
+            self.assertEqual(["path", "query"], definition.input_schema["required"])
+            output = tools.call("search_document", {
+                "path": "sample.docx", "query": "unique finding", "context_characters": 12,
+            })
+            self.assertIn("matches 1-1 of 1", output)
+            self.assertIn("<<<Unique Finding>>>", output)
+            self.assertLess(len(output), 300)
+
+    def test_search_tool_validates_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "sample.html").write_text("needle", encoding="utf-8")
+            tools = WorkspaceTools(Workspace(root), CommandRunner(root))
+            with self.assertRaisesRegex(ToolFailureError, "context_characters"):
+                tools.call("search_document", {
+                    "path": "sample.html", "query": "needle", "context_characters": 501,
+                })
 
     def test_tool_translates_document_errors(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
