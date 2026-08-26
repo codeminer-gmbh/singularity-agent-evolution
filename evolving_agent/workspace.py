@@ -567,6 +567,24 @@ class Workspace:
             ) from unwritable
         return written
 
+    def write_bytes(self, relative_path: str, content: bytes) -> int:
+        """Atomically write trusted tool-produced bytes inside the workspace.
+
+        Binary content is deliberately not exposed as a general model argument;
+        adapters such as the bounded downloader use this without a lossy base64
+        round trip through model context.
+        """
+        if not isinstance(content, bytes):
+            raise WorkspaceError("Binary file content must be bytes.")
+        path = self.resolve(relative_path)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            return _replace_text_atomically(path, content)
+        except OSError as unwritable:
+            raise WorkspaceError(
+                f"{relative_path!r} could not be written: {unwritable}"
+            ) from unwritable
+
     def delete(self, relative_path: str) -> None:
         """Remove one file or one directory tree from the workspace."""
         path = self.resolve(relative_path)

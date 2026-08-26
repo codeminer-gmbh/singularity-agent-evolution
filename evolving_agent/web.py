@@ -8,6 +8,7 @@ predictable in time and size and turns HTML into model-friendly text.
 from __future__ import annotations
 
 import base64
+import hashlib
 import re
 import socket
 from dataclasses import dataclass
@@ -48,6 +49,70 @@ _DOCUMENT_SUFFIXES = frozenset(_DOCUMENT_TYPES.values())
 class WebFetchError(Exception):
     """A URL could not safely be turned into useful bounded text."""
 
+
+@dataclass(frozen=True)
+class DownloadedResource:
+    """A bounded public resource retrieved without text conversion."""
+
+    data: bytes
+    final_url: str
+    content_type: str
+    sha256: str
+    redirects: int
+
+
+def download_url(
+    url: str, *, timeout_seconds: int = 30, max_bytes: int = _MAX_DOWNLOAD_BYTES
+) -> DownloadedResource:
+    """Retrieve arbitrary HTTP(S) bytes for saving in a workspace.
+
+    Unlike :func:`fetch_url`, this intentionally does not decode or extract the
+    response. It bridges images, archives, datasets, and other artifacts into
+    local tools while retaining hard URL, redirect, time, and size bounds.
+    """
+    _validate_url(url)
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int):
+        raise WebFetchError("timeout_seconds must be an integer")
+    if not 1 <= timeout_seconds <= 60:
+        raise WebFetchError("timeout_seconds must be between 1 and 60")
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int):
+        raise WebFetchError("max_bytes must be an integer")
+    if not 1 <= max_bytes <= _MAX_DOWNLOAD_BYTES:
+        raise WebFetchError(f"max_bytes must be between 1 and {_MAX_DOWNLOAD_BYTES}")
+
+    redirects = _Redirects()
+    request = Request(url, headers={"User-Agent": _USER_AGENT, "Accept": "*/*"})
+    try:
+        with build_opener(redirects).open(request, timeout=timeout_seconds) as response:
+            final_url = response.geturl()
+            _validate_url(final_url)
+            declared = response.headers.get("Content-Length")
+            if declared:
+                try:
+                    if int(declared) > max_bytes:
+                        raise WebFetchError(
+                            f"response is larger than the {max_bytes}-byte download limit"
+                        )
+                except ValueError:
+                    pass
+            data = response.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise WebFetchError(f"response exceeded the {max_bytes}-byte download limit")
+            content_type = response.headers.get_content_type().lower()
+    except WebFetchError:
+        raise
+    except HTTPError as exc:
+        raise WebFetchError(f"HTTP {exc.code} while downloading {url}: {exc.reason}") from exc
+    except (URLError, TimeoutError, socket.timeout, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise WebFetchError(f"could not download {url}: {reason}") from exc
+    return DownloadedResource(
+        data=data,
+        final_url=final_url,
+        content_type=content_type or "application/octet-stream",
+        sha256=hashlib.sha256(data).hexdigest(),
+        redirects=len(redirects.destinations),
+    )
 
 
 def _validate_url(url: str) -> None:

@@ -1,0 +1,3 @@
+# Bounded binary web downloads
+
+`fetch_url` intentionally spends model context only on readable text/documents. For remote images, archives, datasets, or other opaque files, use the separately published `download_url(url, path, timeout_seconds?, max_bytes?)`: it validates the workspace destination before network I/O, enforces both declared and streamed size limits, preserves redirect/SSRF policy, writes bytes atomically, and returns final URL, media type, size, and SHA-256. Keep generic model-supplied binary writes unavailable; bytes should flow directly from a bounded trusted adapter into `Workspace.write_bytes`.

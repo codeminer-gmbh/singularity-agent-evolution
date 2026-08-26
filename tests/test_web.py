@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import io
+import hashlib
+import tempfile
 import threading
 import unittest
 import zipfile
@@ -10,7 +12,13 @@ from unittest.mock import patch
 
 from evolving_agent.commands import CommandRunner
 from evolving_agent.tools import ToolFailureError, WorkspaceTools
-from evolving_agent.web import SearchResult, WebFetchError, fetch_url, web_search
+from evolving_agent.web import (
+    SearchResult,
+    WebFetchError,
+    download_url,
+    fetch_url,
+    web_search,
+)
 from evolving_agent.workspace import Workspace
 
 
@@ -111,6 +119,19 @@ class FetchUrlTests(unittest.TestCase):
         self.assertIn("1 redirect(s)", result)
         self.assertNotIn("secret", result)
 
+    def test_download_returns_exact_binary_with_metadata(self) -> None:
+        result = download_url(self.base + "/binary")
+        self.assertEqual(result.data, b"\x00\x01\x02")
+        self.assertEqual(result.content_type, "application/octet-stream")
+        self.assertEqual(result.sha256, hashlib.sha256(result.data).hexdigest())
+
+    def test_download_follows_redirect_and_enforces_actual_size(self) -> None:
+        result = download_url(self.base + "/redirect")
+        self.assertEqual(result.redirects, 1)
+        self.assertEqual(result.final_url, self.base + "/page")
+        with self.assertRaisesRegex(WebFetchError, "download limit"):
+            download_url(self.base + "/binary", max_bytes=2)
+
     def test_refuses_non_text_response(self) -> None:
         with self.assertRaisesRegex(WebFetchError, "not a text"):
             fetch_url(self.base + "/binary")
@@ -195,6 +216,41 @@ class WebSearchTests(unittest.TestCase):
                 web_search(query)
         with self.assertRaises(WebFetchError):
             web_search("valid", max_results=True)  # type: ignore[arg-type]
+
+
+class DownloadToolTests(unittest.TestCase):
+    def test_tool_persists_binary_and_reports_integrity(self) -> None:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                workspace = Workspace(Path(temporary))
+                tools = WorkspaceTools(workspace, CommandRunner(workspace))
+                self.assertIn("download_url", {tool.name for tool in tools.definitions()})
+                result = tools.call(
+                    "download_url",
+                    {
+                        "url": f"http://127.0.0.1:{server.server_port}/binary",
+                        "path": "assets/item.bin",
+                    },
+                )
+                self.assertEqual((Path(temporary) / "assets/item.bin").read_bytes(), b"\x00\x01\x02")
+                self.assertIn(hashlib.sha256(b"\x00\x01\x02").hexdigest(), result)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_tool_rejects_destination_before_network(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Workspace(Path(temporary))
+            tools = WorkspaceTools(workspace, CommandRunner(workspace))
+            with self.assertRaisesRegex(ToolFailureError, "inside the workspace"):
+                tools.call(
+                    "download_url",
+                    {"url": "http://127.0.0.1:1/never", "path": "../escape"},
+                )
 
 
 class FetchToolTests(unittest.TestCase):

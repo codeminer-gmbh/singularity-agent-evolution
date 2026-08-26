@@ -20,7 +20,7 @@ from evolving_agent.commands import CommandRunner
 from evolving_agent.documents import DocumentError, extract_document, page_text
 from evolving_agent.images import ImageError, inspect_raster
 from evolving_agent.patches import PatchError, prepare_unified_diff
-from evolving_agent.web import WebFetchError, fetch_url, web_search
+from evolving_agent.web import WebFetchError, download_url, fetch_url, web_search
 from evolving_agent.workspace import ExactTextEdit, Workspace, WorkspaceError
 
 _MAX_LISTING_CHARACTERS = 8_000
@@ -191,6 +191,39 @@ class WorkspaceTools:
                         },
                     },
                     "required": ["url"],
+                },
+            ),
+            ToolDefinition(
+                name="download_url",
+                description=(
+                    "Download an HTTP or HTTPS resource directly to a workspace file. "
+                    "Use this for images, archives, binary documents, datasets, and other "
+                    "artifacts that fetch_url cannot represent as readable text. The write "
+                    "is atomic and replaces an existing destination."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": "Absolute http:// or https:// URL to download.",
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "Destination path relative to the workspace root.",
+                        },
+                        "timeout_seconds": {
+                            "type": "integer", "minimum": 1, "maximum": 60,
+                            "description": "Per-request timeout; defaults to 30 seconds.",
+                            "default": 30,
+                        },
+                        "max_bytes": {
+                            "type": "integer", "minimum": 1, "maximum": 16000000,
+                            "description": "Hard response limit; defaults to 16000000 bytes.",
+                            "default": 16000000,
+                        },
+                    },
+                    "required": ["url", "path"],
                 },
             ),
             ToolDefinition(
@@ -475,6 +508,7 @@ class WorkspaceTools:
             "search_files": self._search_files,
             "web_search": self._web_search,
             "fetch_url": self._fetch_url,
+            "download_url": self._download_url,
             "read_file": self._read_file,
             "read_document": self._read_document,
             "inspect_archive": self._inspect_archive,
@@ -493,7 +527,14 @@ class WorkspaceTools:
             )
         try:
             return handler(arguments)
-        except (WorkspaceError, WebFetchError, DocumentError, ArchiveError, PatchError, ImageError) as refused:
+        except (
+            WorkspaceError,
+            WebFetchError,
+            DocumentError,
+            ArchiveError,
+            PatchError,
+            ImageError,
+        ) as refused:
             raise ToolFailureError(str(refused)) from refused
 
     def _inspect_image(self, arguments: Mapping[str, Any]) -> ImageResult:
@@ -584,6 +625,29 @@ class WorkspaceTools:
             timeout_seconds=timeout if timeout is not None else 20,
             start_character=start,
             max_characters=maximum,
+        )
+
+    def _download_url(self, arguments: Mapping[str, Any]) -> str:
+        """Retrieve bounded bytes and atomically persist them in the workspace."""
+        timeout = _optional_positive_integer(arguments, "timeout_seconds", maximum=60)
+        maximum = _optional_positive_integer(
+            arguments, "max_bytes", maximum=16_000_000
+        )
+        path = _text_argument(arguments, "path")
+        # Fail on an invalid destination before spending time or bandwidth.
+        self._workspace.resolve(path)
+        resource = download_url(
+            _text_argument(arguments, "url"),
+            timeout_seconds=timeout if timeout is not None else 30,
+            max_bytes=maximum if maximum is not None else 16_000_000,
+        )
+        written = self._workspace.write_bytes(path, resource.data)
+        redirect_note = f", {resource.redirects} redirect(s)" if resource.redirects else ""
+        return (
+            f"Downloaded {written} bytes to {path}.\n"
+            f"URL: {resource.final_url}\n"
+            f"Content-Type: {resource.content_type}{redirect_note}\n"
+            f"SHA-256: {resource.sha256}"
         )
 
     def _read_file(self, arguments: Mapping[str, Any]) -> str:
