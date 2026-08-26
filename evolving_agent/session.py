@@ -5,6 +5,7 @@ That includes function calls and their matching outputs, so a later exchange has
 both the model's reasoning and the evidence gathered on its behalf.
 """
 
+import base64
 import json
 import logging
 import math
@@ -14,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from evolving_agent.mcp_client import McpError, ToolDescription, ToolOutcome
+from evolving_agent.mcp_client import McpError, ToolDescription, ToolImage, ToolOutcome
 from evolving_agent.model import ModelReply, ToolCall, tool_schemas
 
 _LOG = logging.getLogger(__name__)
@@ -52,6 +53,8 @@ number of worker threads while still making multi-URL research latency close
 to the slowest fetch instead of the sum of all fetches.
 """
 _TOOL_RESULT = "function_call_output"
+_IMAGE_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+_MAX_TOOL_IMAGE_BYTES = 10_000_000
 _EMPTY_REPLY_NUDGE = (
     "Your previous response contained neither an answer nor a tool call. "
     "Give the complete answer now, or use a tool if more work is necessary."
@@ -159,7 +162,7 @@ class ToolAgentSession:
         _LOG.info("Session stopped after %s steps: %s", steps, reason)
         return SessionOutcome(False, "", steps, reason, tuple(_recent(conversation)))
 
-    def _tool_outputs(self, calls: Sequence[ToolCall]) -> list[str]:
+    def _tool_outputs(self, calls: Sequence[ToolCall]) -> list[Any]:
         """Execute a provider batch, overlapping only independent observations.
 
         Responses commonly emits several reads in one turn.  Running those
@@ -184,7 +187,7 @@ class ToolAgentSession:
                 return [future.result() for future in futures]
         return [self._tool_output(call, position) for position, call in indexed]
 
-    def _tool_output(self, call: ToolCall, position: int) -> str:
+    def _tool_output(self, call: ToolCall, position: int) -> Any:
         """Execute one call, turning every refusal into model-visible text."""
         if position > _MAX_TOOL_CALLS_PER_EXCHANGE:
             return (
@@ -195,7 +198,18 @@ class ToolAgentSession:
         # subsequent file writes start after the session promised to stop.
         if self._deadline.expired():
             return "Tool call was not run because the session time budget ran out. Give the best final answer now."
-        return self._observe(call)
+        return self._observe_output(call)
+
+    def _observe_output(self, call: ToolCall) -> Any:
+        """Run a tool and preserve image blocks for a vision-capable model.
+
+        Responses function outputs accept text, image, and file content blocks.
+        Keeping an MCP image as an image here is what makes ``inspect_image``
+        genuinely visual; reducing it to a sentence merely tells the model
+        that an image existed.  The older text-only ``_observe`` boundary is
+        retained for alternate sessions and focused callers.
+        """
+        return _render_observation(_observe_outcome(self._tools, call))
 
     def _observe(self, call: ToolCall) -> str:
         """Run one model request while containing adapter failures.
