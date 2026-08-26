@@ -28,6 +28,9 @@ _MAX_READ_BYTES = 64_000
 _MAX_LISTED_FILES = 500
 """How many paths one model-facing listing returns, so a large tree cannot fill the context."""
 
+_MAX_LISTING_SCAN_FILES = 50_000
+"""How many entries a filtered discovery may inspect before asking for a narrower path."""
+
 _MAX_SEARCH_BYTES = 32_000_000
 _MAX_SEARCH_MATCHES = 200
 _MAX_SEARCH_LINE_BYTES = 16_000
@@ -62,6 +65,15 @@ class SearchMatch:
     relative_path: str
     line_number: int
     line: str
+
+
+@dataclass(frozen=True)
+class ListingReport:
+    """A filtered file listing and whether traversal or output was bounded."""
+
+    entries: tuple[FileEntry, ...]
+    files_scanned: int
+    truncated: bool
 
 
 @dataclass(frozen=True)
@@ -240,6 +252,73 @@ class Workspace:
             if len(found) == _MAX_LISTED_FILES:
                 break
         return tuple(found)
+
+    def find_entries(
+        self,
+        *,
+        relative_path: str = ".",
+        pattern: str | None = None,
+        max_results: int = _MAX_LISTED_FILES,
+    ) -> ListingReport:
+        """Discover files under one path, optionally filtering by a POSIX glob.
+
+        Unlike :meth:`entries`, this can search beyond the first 500 files in a
+        large tree. Both traversal and returned matches remain bounded. The
+        pattern is matched against paths relative to the requested directory;
+        ``*`` does not cross a directory while ``**`` can. A leading ``**/``
+        also matches files directly in the requested directory.
+        """
+        if pattern is not None and not pattern.strip():
+            raise WorkspaceError("The file pattern must be non-blank when supplied.")
+        if (
+            isinstance(max_results, bool)
+            or not isinstance(max_results, int)
+            or not 1 <= max_results <= _MAX_LISTED_FILES
+        ):
+            raise WorkspaceError(
+                f"max_results must be between 1 and {_MAX_LISTED_FILES}."
+            )
+        target = self.resolve(relative_path)
+        if target.is_file():
+            candidates: Iterator[Path] = iter((target,))
+            match_root = target.parent
+        elif target.is_dir():
+            candidates = _contained_paths(target)
+            match_root = target
+        else:
+            raise WorkspaceError(
+                f"{relative_path!r} is not a file or directory in the workspace."
+            )
+
+        root = self._root.resolve()
+        found: list[FileEntry] = []
+        scanned = 0
+        truncated = False
+        for path in candidates:
+            relative = path.relative_to(root)
+            if _is_skipped(relative):
+                continue
+            scanned += 1
+            if scanned > _MAX_LISTING_SCAN_FILES:
+                truncated = True
+                break
+            local = path.relative_to(match_root).as_posix()
+            if pattern is not None and not _glob_matches(local, pattern):
+                continue
+            try:
+                size = path.stat().st_size
+            except OSError as unreadable:
+                raise WorkspaceError(
+                    f"{relative.as_posix()!r} could not be inspected: {unreadable}"
+                ) from unreadable
+            found.append(FileEntry(relative.as_posix(), size))
+            if len(found) == max_results:
+                # Avoid an unbounded look-ahead; conservatively invite narrowing.
+                truncated = True
+                break
+        return ListingReport(
+            tuple(found), min(scanned, _MAX_LISTING_SCAN_FILES), truncated
+        )
 
     def is_empty(self) -> bool:
         """Report whether the tree holds no file worth improving on."""
@@ -480,6 +559,8 @@ class Workspace:
         *,
         relative_path: str = ".",
         case_sensitive: bool = True,
+        file_pattern: str | None = None,
+        max_matches: int = _MAX_SEARCH_MATCHES,
     ) -> SearchReport:
         """Find literal text in a file or subtree without following links.
 
@@ -490,6 +571,16 @@ class Workspace:
         """
         if not query:
             raise WorkspaceError("A non-empty search query is required.")
+        if file_pattern is not None and not file_pattern.strip():
+            raise WorkspaceError("The file pattern must be non-blank when supplied.")
+        if (
+            isinstance(max_matches, bool)
+            or not isinstance(max_matches, int)
+            or not 1 <= max_matches <= _MAX_SEARCH_MATCHES
+        ):
+            raise WorkspaceError(
+                f"max_results must be between 1 and {_MAX_SEARCH_MATCHES}."
+            )
         target = self.resolve(relative_path)
         if target.is_file():
             candidates: Iterator[Path] = iter((target,))
@@ -501,6 +592,7 @@ class Workspace:
             )
 
         root = self._root.resolve()
+        match_root = target if target.is_dir() else target.parent
         needle = query if case_sensitive else query.casefold()
         matches: list[SearchMatch] = []
         files_searched = 0
@@ -510,6 +602,10 @@ class Workspace:
             relative = path.relative_to(root)
             if _is_skipped(relative):
                 continue
+            if file_pattern is not None:
+                local = path.relative_to(match_root).as_posix()
+                if not _glob_matches(local, file_pattern):
+                    continue
             if bytes_searched >= _MAX_SEARCH_BYTES:
                 truncated = True
                 break
@@ -535,7 +631,7 @@ class Workspace:
                                     searchable.rstrip("\r\n")[:500],
                                 )
                             )
-                            if len(matches) == _MAX_SEARCH_MATCHES:
+                            if len(matches) == max_matches:
                                 truncated = True
                                 break
                         if consumed < len(raw_line):
@@ -696,6 +792,14 @@ def _is_skipped(relative: Path) -> bool:
     return (
         any(part in _SKIPPED_DIRECTORY_NAMES for part in relative.parts)
         or relative.suffix in _BYTECODE_SUFFIXES
+    )
+
+
+def _glob_matches(relative: str, pattern: str) -> bool:
+    """Match one POSIX relative path with intuitive recursive-glob semantics."""
+    path = PurePosixPath(relative)
+    return path.match(pattern) or (
+        pattern.startswith("**/") and path.match(pattern.removeprefix("**/"))
     )
 
 

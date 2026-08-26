@@ -73,10 +73,31 @@ class WorkspaceTools:
             ToolDefinition(
                 name="list_files",
                 description=(
-                    "List every file in the workspace with its size in bytes. "
-                    "Takes no arguments."
+                    "List workspace files with sizes. Optionally narrow a large tree "
+                    "by directory and POSIX glob."
                 ),
-                input_schema={"type": "object", "properties": {}, "required": []},
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "File or directory to list; defaults to the whole workspace.",
+                            "default": ".",
+                        },
+                        "pattern": {
+                            "type": "string",
+                            "description": "Optional POSIX glob relative to path, such as **/*.py.",
+                        },
+                        "max_results": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 500,
+                            "description": "Maximum matches; defaults to 500.",
+                            "default": 500,
+                        },
+                    },
+                    "required": [],
+                },
             ),
             ToolDefinition(
                 name="inspect_image",
@@ -115,6 +136,17 @@ class WorkspaceTools:
                             "type": "boolean",
                             "description": "Whether letter case must match.",
                             "default": True,
+                        },
+                        "file_pattern": {
+                            "type": "string",
+                            "description": "Optional POSIX glob for files under path, such as **/*.py.",
+                        },
+                        "max_results": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 200,
+                            "description": "Maximum matching lines; defaults to 200.",
+                            "default": 200,
                         },
                     },
                     "required": ["query"],
@@ -551,16 +583,34 @@ class WorkspaceTools:
         )
 
     def _list_files(self, arguments: Mapping[str, Any]) -> str:
-        """Return the workspace's files, one per line, with their sizes."""
-        del arguments
-        entries = self._workspace.entries()
-        if not entries:
-            return "The workspace is empty."
-        listing = "\n".join(
-            f"{entry.relative_path} ({entry.byte_size} bytes)" for entry in entries
+        """Return a bounded, optionally filtered file discovery."""
+        path_value = arguments.get("path", ".")
+        if not isinstance(path_value, str) or not path_value.strip():
+            raise ToolFailureError("'path' must be a non-blank string when supplied.")
+        pattern = arguments.get("pattern")
+        if pattern is not None and (not isinstance(pattern, str) or not pattern.strip()):
+            raise ToolFailureError("'pattern' must be a non-blank string when supplied.")
+        maximum = _optional_positive_integer(arguments, "max_results", maximum=500)
+        report = self._workspace.find_entries(
+            relative_path=path_value,
+            pattern=pattern,
+            max_results=maximum if maximum is not None else 500,
         )
-        if len(listing) <= _MAX_LISTING_CHARACTERS:
-            return listing
+        if not report.entries:
+            listing = "No matching files." if pattern else "The workspace path has no files."
+        else:
+            listing = "\n".join(
+                f"{entry.relative_path} ({entry.byte_size} bytes)"
+                for entry in report.entries
+            )
+        suffix = ""
+        if report.truncated:
+            suffix = (
+                f"\n... [results bounded after scanning {report.files_scanned} files; "
+                "narrow path/pattern or lower max_results]"
+            )
+        if len(listing) + len(suffix) <= _MAX_LISTING_CHARACTERS:
+            return listing + suffix
         return (
             f"{listing[:_MAX_LISTING_CHARACTERS]}\n"
             f"... [truncated at {_MAX_LISTING_CHARACTERS} characters]"
@@ -571,12 +621,18 @@ class WorkspaceTools:
         path_value = arguments.get("path", ".")
         if not isinstance(path_value, str) or not path_value.strip():
             raise ToolFailureError("'path' must be a non-blank string when supplied.")
+        pattern = arguments.get("file_pattern")
+        if pattern is not None and (not isinstance(pattern, str) or not pattern.strip()):
+            raise ToolFailureError("'file_pattern' must be a non-blank string when supplied.")
+        maximum = _optional_positive_integer(arguments, "max_results", maximum=200)
         report = self._workspace.search_text(
             _text_argument(arguments, "query"),
             relative_path=path_value,
             case_sensitive=_boolean_argument(
                 arguments, "case_sensitive", default=True
             ),
+            file_pattern=pattern,
+            max_matches=maximum if maximum is not None else 200,
         )
         if report.matches:
             lines = [
